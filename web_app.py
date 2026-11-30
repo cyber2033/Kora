@@ -1,0 +1,2672 @@
+"""Custom-built standalone Web Dashboard for Real-Time PPE Safety Violation Detection."""
+import base64
+from datetime import datetime
+import io
+import ipaddress
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+from flask import Flask, Response, jsonify, render_template_string, request
+import yaml
+
+from src.pipeline import PPEPipeline
+
+ROOT = Path(__file__).resolve().parent
+
+app = Flask(__name__)
+
+_MAX_IMAGE_SIDE = 1280
+_MAX_URL_BYTES = 20 * 1024 * 1024
+
+
+def _box_iou_xyxy(a, b):
+    """Compute IoU between two (x1, y1, x2, y2) bounding boxes."""
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / max(1.0, area_a + area_b - inter)
+
+
+def _build_violation_tag(record):
+    """Build a concise human-readable violation label for one worker record."""
+    missing = []
+    if record.get("helmet_violation"):
+        missing.append("No Helmet")
+    if record.get("vest_violation"):
+        missing.append("No Vest")
+    if record.get("restricted_violation"):
+        zones = record.get("zones") or []
+        missing.append(f"Restricted ({','.join(zones)})" if zones else "Restricted Zone")
+    return ", ".join(missing) if missing else "PPE Violation"
+
+
+def _decode_image_bytes(image_bytes):
+    """Decode local or internet image bytes (handles WebP, PNG alpha, EXIF rotation) to BGR."""
+    if not image_bytes:
+        return None
+    frame = None
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (245, 245, 245))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img
+            frame = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+    except Exception:
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        if nparr.size > 0:
+            frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+    if frame is None or frame.size == 0:
+        return None
+
+    h, w = frame.shape[:2]
+    max_side = max(h, w)
+    if max_side > _MAX_IMAGE_SIDE:
+        scale = _MAX_IMAGE_SIDE / float(max_side)
+        frame = cv2.resize(
+            frame,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return frame
+
+
+def _fetch_url_image(raw_url):
+    """Fetch an internet image URL or decode a data:image base64 URI."""
+    url = (raw_url or "").strip()
+    if not url:
+        raise ValueError("Please provide an image URL.")
+
+    if url.startswith("data:image/"):
+        if "," not in url:
+            raise ValueError("Invalid data URI image.")
+        header, payload = url.split(",", 1)
+        ext = header.split(";")[0].split("/")[-1].split("+")[0] or "png"
+        if ";base64" in header:
+            data = base64.b64decode(payload)
+        else:
+            data = urllib.parse.unquote_to_bytes(payload)
+        return data, f"pasted_image.{ext}"
+
+    parsed = urllib.parse.urlparse(url)
+    # Unwrap Google Images redirect URLs (e.g. /imgres?imgurl=https://...)
+    if parsed.netloc.lower().endswith("google.com") and parsed.path == "/imgres":
+        qs = urllib.parse.parse_qs(parsed.query)
+        if "imgurl" in qs and qs["imgurl"]:
+            url = qs["imgurl"][0]
+            parsed = urllib.parse.urlparse(url)
+
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("URL must start with http://, https://, or data:image/")
+
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Invalid URL hostname.")
+    lan_mode = "--lan" in sys.argv
+    try:
+        for res in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80)):
+            ip = ipaddress.ip_address(res[4][0])
+            if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+                raise ValueError("Blocked unsafe network address.")
+            if lan_mode and (ip.is_private or ip.is_loopback):
+                raise ValueError("Private network URLs are disabled in --lan mode.")
+    except socket.gaierror as e:
+        raise ValueError(f"Could not resolve hostname '{host}': {e}") from e
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            data = resp.read(_MAX_URL_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        raise ValueError(f"Website returned HTTP {e.code}. Try copying the image or dragging it directly.") from e
+    except Exception as e:
+        raise ValueError(f"Could not download image: {e}") from e
+
+    if len(data) > _MAX_URL_BYTES:
+        raise ValueError("Remote image is larger than 20 MB.")
+    if "text/html" in ctype and not data.lstrip().startswith(b"<svg"):
+        raise ValueError("Link points to a webpage, not an image file. Copy or drag the actual image.")
+
+    name = Path(urllib.parse.unquote(parsed.path)).name or parsed.netloc
+    if len(name) > 40:
+        name = name[-40:]
+    return data, name
+
+# Global runtime state
+class StreamManager:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._frame_cond = threading.Condition()
+        self.pipeline = None
+        self.cap = None
+        self.mode = "video"  # "video" or "image"
+        self.is_webcam = True
+        self.source = "0"
+        self._source_dirty = False
+        self.confidence = 0.35
+        self.show_debug = False
+        self.jacket_mode = "smart"
+        self.running = True
+        self.paused = False
+        self.current_image_bytes = None
+        self._uploaded_image_frame = None
+        self._raw_frame = None
+        self._raw_seq = 0
+        self._output_bytes = None
+        self._output_seq = 0
+        self._video_fps = 30.0
+        self.latest_stats = {
+            "workers": 0,
+            "violations": 0,
+            "fps": 0.0,
+            "latency_ms": 0.0,
+            "source": "Live Camera (0)",
+            "is_webcam": True,
+            "mode": "video",
+            "jacket_mode": "smart",
+            "paused": False,
+        }
+        self.recent_events = []
+        self._incidents = []
+        self._incident_seq = 0
+        self._snoozed_tracks = {}
+
+        # Load base configuration
+        with open(ROOT / "config.yaml", "r", encoding="utf-8") as f:
+            self.cfg = yaml.safe_load(f)
+
+        self.jacket_mode = self.cfg.get("jacket_mode", "smart")
+        self._init_pipeline()
+
+        threading.Thread(target=self._capture_loop, daemon=True).start()
+        threading.Thread(target=self._process_loop, daemon=True).start()
+
+    def _init_pipeline(self):
+        cfg_model = self.cfg.get("model", "weights/best.pt")
+        if (ROOT / cfg_model).exists():
+            model_file = cfg_model
+        elif (ROOT / "weights/best.pt").exists():
+            model_file = "weights/best.pt"
+        else:
+            model_file = "weights/best.onnx"
+        self.pipeline = PPEPipeline.from_config(
+            self.cfg,
+            model_path=str(ROOT / model_file),
+            source_name=str(self.source),
+            show_debug=self.show_debug,
+        )
+        self.pipeline.conf = self.confidence
+        self.pipeline.jacket_mode = self.jacket_mode
+        self.pipeline.audio_alert = False
+
+    def _open_source_on_capture_thread(self):
+        """Open or switch cv2.VideoCapture strictly from the capture thread."""
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+
+        with self.lock:
+            is_cam = self.is_webcam
+            src = self.source
+            mode = self.mode
+            self._source_dirty = False
+
+        if mode != "video":
+            return
+
+        if is_cam:
+            cam_id = int(self.cfg.get("camera_id", 0))
+            cam_w = int(self.cfg.get("camera_width", 640))
+            cam_h = int(self.cfg.get("camera_height", 480))
+            cam_fps = int(self.cfg.get("camera_fps", 30))
+
+            # Prefer Windows Media Foundation (MSMF) first for true ~30 FPS webcam capture,
+            # falling back to DirectShow / default backend only if MSMF cannot open.
+            cap = None
+            for backend in (cv2.CAP_MSMF, cv2.CAP_DSHOW, None):
+                candidate = cv2.VideoCapture(cam_id) if backend is None else cv2.VideoCapture(cam_id, backend)
+                if candidate.isOpened():
+                    cap = candidate
+                    break
+                candidate.release()
+
+            if cap is not None and cap.isOpened():
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, cam_w)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cam_h)
+                cap.set(cv2.CAP_PROP_FPS, cam_fps)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                for _ in range(2):
+                    cap.read()
+                self.cap = cap
+                self._video_fps = float(cam_fps)
+                return
+            if cap is not None:
+                cap.release()
+            # Fallback to demo video if camera cannot be accessed
+            with self.lock:
+                self.is_webcam = False
+                self.source = "sample.mp4"
+                self.latest_stats["source"] = "sample.mp4"
+                self.latest_stats["is_webcam"] = False
+                self.latest_stats["mode"] = "video"
+            src = "sample.mp4"
+
+        vid_path = ROOT / src
+        if not vid_path.exists():
+            vid_path = ROOT / "sample.mp4"
+        cap = cv2.VideoCapture(str(vid_path))
+        self.cap = cap
+        self._video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+
+    def _reset_incidents(self):
+        self._incidents.clear()
+        self.recent_events.clear()
+        self._snoozed_tracks.clear()
+        self._incident_seq = 0
+
+    def clear_events(self):
+        """Dismiss current violation log items and snooze currently active alerts briefly."""
+        now_mono = time.monotonic()
+        with self.lock:
+            for inc in self._incidents:
+                if inc["status"] == "active" and inc.get("track_id") is not None:
+                    self._snoozed_tracks[inc["track_id"]] = now_mono + 45.0
+            self._incidents.clear()
+            self.recent_events.clear()
+
+    def _sync_recent_events(self):
+        active = sorted(
+            [i for i in self._incidents if i["status"] == "active"],
+            key=lambda i: i["last_seen_ts"],
+            reverse=True,
+        )
+        resolved = sorted(
+            [i for i in self._incidents if i["status"] != "active"],
+            key=lambda i: i["last_seen_ts"],
+            reverse=True,
+        )
+        ordered = (active + resolved)[:10]
+        self._incidents = ordered
+        self.recent_events = [
+            {
+                "id": i["id"],
+                "worker": i["worker"],
+                "violation": i["violation"],
+                "status": i["status"],
+                "first_seen": i["first_seen"],
+                "time": i["time"],
+                "duration_s": i["duration_s"],
+            }
+            for i in ordered
+        ]
+
+    def _find_matching_incident(self, tid, box, now_mono, matched_ids):
+        if tid is not None:
+            for inc in self._incidents:
+                if inc["id"] in matched_ids:
+                    continue
+                if inc["track_id"] == tid and (
+                    inc["status"] == "active" or (now_mono - inc["last_seen_ts"]) <= 2.5
+                ):
+                    return inc
+
+        bx1, by1, bx2, by2 = box
+        cx, cy = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
+        diag = max(20.0, float(np.hypot(bx2 - bx1, by2 - by1)))
+        for inc in self._incidents:
+            if inc["id"] in matched_ids:
+                continue
+            if inc["status"] != "active" and (now_mono - inc["last_seen_ts"]) > 3.5:
+                continue
+            ibox = inc.get("box")
+            if not ibox:
+                continue
+            if _box_iou_xyxy(box, ibox) >= 0.25:
+                return inc
+            icx, icy = (ibox[0] + ibox[2]) * 0.5, (ibox[1] + ibox[3]) * 0.5
+            if np.hypot(cx - icx, cy - icy) <= 0.45 * diag:
+                return inc
+        return None
+
+    def _update_live_incidents(self, records):
+        """Maintain 1 consolidated incident card per violating worker instead of repeating rows."""
+        now_mono = time.monotonic()
+        now_str = datetime.now().strftime("%H:%M:%S")
+        matched_ids = set()
+
+        for idx, r in enumerate(records, start=1):
+            tid = r.get("track_id")
+            box = r["box"]
+            if r.get("violation"):
+                if tid is not None and self._snoozed_tracks.get(tid, 0.0) > now_mono:
+                    continue
+                tag = _build_violation_tag(r)
+                inc = self._find_matching_incident(tid, box, now_mono, matched_ids)
+                if inc is not None:
+                    matched_ids.add(inc["id"])
+                    inc["track_id"] = tid if tid is not None else inc["track_id"]
+                    inc["violation"] = tag
+                    inc["time"] = now_str
+                    inc["last_seen_ts"] = now_mono
+                    inc["box"] = box
+                    inc["status"] = "active"
+                    inc["duration_s"] = int(max(0, now_mono - inc["started_ts"]))
+                else:
+                    self._incident_seq += 1
+                    w_num = tid if tid is not None else idx
+                    new_inc = {
+                        "id": self._incident_seq,
+                        "track_id": tid,
+                        "worker": f"Worker {w_num}",
+                        "violation": tag,
+                        "status": "active",
+                        "first_seen": now_str,
+                        "time": now_str,
+                        "duration_s": 0,
+                        "box": box,
+                        "started_ts": now_mono,
+                        "last_seen_ts": now_mono,
+                    }
+                    self._incidents.append(new_inc)
+                    matched_ids.add(new_inc["id"])
+            else:
+                if tid is not None:
+                    self._snoozed_tracks.pop(tid, None)
+                for inc in self._incidents:
+                    if inc["status"] == "active" and inc["id"] not in matched_ids:
+                        if (tid is not None and inc["track_id"] == tid) or (
+                            inc.get("box") and _box_iou_xyxy(box, inc["box"]) >= 0.28
+                        ):
+                            inc["status"] = "resolved"
+                            inc["time"] = now_str
+                            inc["duration_s"] = int(max(0, now_mono - inc["started_ts"]))
+                            matched_ids.add(inc["id"])
+                            break
+
+        # Auto-resolve active incidents after a worker leaves frame for > 3.5s
+        for inc in self._incidents:
+            if inc["status"] == "active" and inc["id"] not in matched_ids:
+                if (now_mono - inc["last_seen_ts"]) > 3.5:
+                    inc["status"] = "resolved"
+                    inc["time"] = now_str
+                    inc["duration_s"] = int(max(0, inc["last_seen_ts"] - inc["started_ts"]))
+
+        self._sync_recent_events()
+
+    def switch_source(self, is_webcam=False, video_name="sample.mp4"):
+        with self.lock:
+            self.mode = "video"
+            self.paused = False
+            self._uploaded_image_frame = None
+            self.is_webcam = is_webcam
+            self.source = "0" if is_webcam else video_name
+            self.latest_stats["source"] = "Live Camera (0)" if is_webcam else video_name
+            self.latest_stats["is_webcam"] = is_webcam
+            self.latest_stats["mode"] = "video"
+            self.latest_stats["paused"] = False
+            self._reset_incidents()
+            if self.pipeline:
+                self.pipeline.reset_tracking()
+            self._source_dirty = True
+
+    def toggle_pause(self, paused=None):
+        with self.lock:
+            self.paused = (not self.paused) if paused is None else bool(paused)
+            self.latest_stats["paused"] = self.paused
+            return self.paused
+
+    def _reprocess_static_image(self):
+        """Re-run inference on the currently loaded static image without nesting locks."""
+        with self.lock:
+            if self.mode != "image" or self._uploaded_image_frame is None:
+                return
+            frame_copy = self._uploaded_image_frame.copy()
+            pipeline = self.pipeline
+
+        with self._infer_lock:
+            annotated, records = pipeline.process_frame(frame_copy, is_static=True)
+
+        worker_count = len(records)
+        active_violations = sum(1 for r in records if r.get("violation"))
+        latency = pipeline.last_latency_ms
+        ok, buffer = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+        with self.lock:
+            if self.mode != "image":
+                return
+            self.latest_stats["workers"] = worker_count
+            self.latest_stats["violations"] = active_violations
+            self.latest_stats["latency_ms"] = round(latency, 1)
+            self.latest_stats["fps"] = round(1000.0 / latency, 1) if latency > 0 else 0.0
+
+            self._reset_incidents()
+            now_str = datetime.now().strftime("%H:%M:%S")
+            now_mono = time.monotonic()
+            for idx, r in enumerate(records, start=1):
+                if r.get("violation"):
+                    self._incident_seq += 1
+                    w_num = r.get("track_id") if r.get("track_id") is not None else idx
+                    self._incidents.append({
+                        "id": self._incident_seq,
+                        "track_id": w_num,
+                        "worker": f"Worker {w_num}",
+                        "violation": _build_violation_tag(r),
+                        "status": "active",
+                        "first_seen": now_str,
+                        "time": now_str,
+                        "duration_s": 0,
+                        "box": r["box"],
+                        "started_ts": now_mono,
+                        "last_seen_ts": now_mono,
+                    })
+            self._sync_recent_events()
+
+        if ok:
+            jpeg_bytes = buffer.tobytes()
+            with self._frame_cond:
+                self.current_image_bytes = jpeg_bytes
+                self._output_bytes = jpeg_bytes
+                self._output_seq += 1
+                self._frame_cond.notify_all()
+
+    def process_image(self, image_bytes, filename="uploaded_image.jpg"):
+        """Run PPE detection on a single uploaded or internet image with zero disk footprint."""
+        frame = _decode_image_bytes(image_bytes)
+        if frame is None:
+            return False, "Failed to decode image (unsupported format or corrupted file)"
+
+        with self.lock:
+            self.mode = "image"
+            self.paused = False
+            self._uploaded_image_frame = frame
+            self._source_dirty = True
+            self.latest_stats["source"] = filename
+            self.latest_stats["is_webcam"] = False
+            self.latest_stats["mode"] = "image"
+            self.latest_stats["paused"] = False
+
+        self._reprocess_static_image()
+        return True, "Image processed successfully"
+
+    def process_uploaded_video(self, video_bytes, filename="uploaded_video.mp4"):
+        """Validate, save single temporary uploaded video, and switch source stream."""
+        target_path = ROOT / "uploaded_input.mp4"
+        with open(target_path, "wb") as f:
+            f.write(video_bytes)
+
+        test_cap = cv2.VideoCapture(str(target_path))
+        ok_open = test_cap.isOpened()
+        ok_read = False
+        if ok_open:
+            ok_read, _ = test_cap.read()
+        test_cap.release()
+        if not ok_open or not ok_read:
+            target_path.unlink(missing_ok=True)
+            return False, "Unsupported or corrupted video file (could not decode frames)"
+
+        with self.lock:
+            self.mode = "video"
+            self.paused = False
+            self._uploaded_image_frame = None
+            self.is_webcam = False
+            self.source = "uploaded_input.mp4"
+            self.latest_stats["source"] = filename
+            self.latest_stats["is_webcam"] = False
+            self.latest_stats["mode"] = "video"
+            self.latest_stats["paused"] = False
+            self._reset_incidents()
+            if self.pipeline:
+                self.pipeline.reset_tracking()
+            self._source_dirty = True
+
+        return True, "Video loaded successfully"
+
+    def set_confidence(self, conf):
+        with self.lock:
+            self.confidence = float(conf)
+            if self.pipeline:
+                self.pipeline.conf = self.confidence
+        self._reprocess_static_image()
+
+    def set_debug(self, show_debug):
+        with self.lock:
+            self.show_debug = bool(show_debug)
+            if self.pipeline:
+                self.pipeline.show_debug = self.show_debug
+        self._reprocess_static_image()
+
+    def set_jacket_mode(self, mode):
+        valid_mode = mode if mode in {"strict", "smart", "allow_dark"} else "smart"
+        with self.lock:
+            self.jacket_mode = valid_mode
+            self.latest_stats["jacket_mode"] = valid_mode
+            if self.pipeline:
+                self.pipeline.jacket_mode = valid_mode
+        self._reprocess_static_image()
+
+    def _capture_loop(self):
+        """Continuously reads frames on a single thread, draining webcam buffer for zero lag."""
+        self._open_source_on_capture_thread()
+        while self.running:
+            with self.lock:
+                dirty = self._source_dirty
+                mode = self.mode
+                is_cam = self.is_webcam
+                is_paused = self.paused
+
+            if dirty or (mode == "video" and (self.cap is None or not self.cap.isOpened())):
+                self._open_source_on_capture_thread()
+                with self.lock:
+                    mode = self.mode
+                    is_cam = self.is_webcam
+
+            if mode != "video" or self.cap is None or not self.cap.isOpened():
+                time.sleep(0.05)
+                continue
+
+            if is_paused and not is_cam:
+                time.sleep(0.05)
+                continue
+
+            t_start = time.perf_counter()
+            ret, frame = self.cap.read()
+            if not ret:
+                if not is_cam:
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    time.sleep(0.01)
+                else:
+                    time.sleep(0.02)
+                continue
+
+            with self.lock:
+                if self.mode == "video" and not self._source_dirty:
+                    self._raw_frame = frame
+                    self._raw_seq += 1
+
+            # Pace recorded video playback at native FPS; never sleep on live webcam
+            if not is_cam and self._video_fps > 0:
+                target_dt = 1.0 / min(30.0, self._video_fps)
+                elapsed = time.perf_counter() - t_start
+                if elapsed < target_dt:
+                    time.sleep(target_dt - elapsed)
+
+    def _process_loop(self):
+        """Runs pipeline inference on the freshest captured frame without blocking API routes."""
+        last_seq = -1
+        frame_idx = 0
+        while self.running:
+            frame = None
+            with self.lock:
+                if self.paused:
+                    frame = None
+                elif self.mode == "video" and self._raw_frame is not None and self._raw_seq != last_seq:
+                    frame = self._raw_frame.copy()
+                    last_seq = self._raw_seq
+                    pipeline = self.pipeline
+
+            if frame is None:
+                time.sleep(0.003)
+                continue
+
+            frame_idx += 1
+            with self._infer_lock:
+                annotated, records = pipeline.process_frame(frame)
+
+            worker_count = len(records)
+            active_violations = sum(1 for r in records if r.get("violation"))
+            latency = pipeline.last_latency_ms
+            fps = pipeline.avg_fps if pipeline.avg_fps > 0 else ((1000.0 / latency) if latency > 0 else 0.0)
+
+            with self.lock:
+                self.latest_stats["workers"] = worker_count
+                self.latest_stats["violations"] = active_violations
+                self.latest_stats["latency_ms"] = round(latency, 1)
+                self.latest_stats["fps"] = round(fps, 1)
+
+                if self.mode != "image":
+                    self._update_live_incidents(records)
+
+            ok, buffer = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            if ok:
+                jpeg_bytes = buffer.tobytes()
+                with self._frame_cond:
+                    self._output_bytes = jpeg_bytes
+                    self._output_seq += 1
+                    self._frame_cond.notify_all()
+
+    def generate_frames(self):
+        last_sent_seq = -1
+        while self.running:
+            with self._frame_cond:
+                while self.running and self._output_seq == last_sent_seq:
+                    self._frame_cond.wait(timeout=0.5)
+                    if self.mode == "image" and self.current_image_bytes is not None:
+                        break
+                frame_bytes = self.current_image_bytes if self.mode == "image" else self._output_bytes
+                last_sent_seq = self._output_seq
+
+            if frame_bytes is not None:
+                yield (b"--frame\r\n"
+                       b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n")
+            if self.mode == "image":
+                time.sleep(0.15)
+
+
+manager = StreamManager()
+
+# ==================== HTML / CSS / JS TEMPLATE ====================
+HTML_PAGE = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Kora — Real-Time PPE Safety Compliance</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-page: #0b0b0c;
+            --bg-card: #141415;
+            --bg-card-subtle: #19191b;
+            --border-card: #232325;
+            --border-subtle: #1c1c1e;
+            --accent-amber: #f5b942;
+            --accent-amber-glow: rgba(245, 185, 66, 0.15);
+            --accent-amber-subtle: rgba(245, 185, 66, 0.08);
+            --danger-red: #ef4444;
+            --danger-red-bg: rgba(239, 68, 68, 0.1);
+            --danger-red-border: rgba(239, 68, 68, 0.3);
+            --success-green: #22c55e;
+            --success-green-bg: rgba(34, 197, 94, 0.1);
+            --success-green-border: rgba(34, 197, 94, 0.3);
+            --text-primary: #f4f4f6;
+            --text-secondary: #8a8a93;
+            --text-muted: #5e5e66;
+            --radius-card: 14px;
+            --radius-sm: 8px;
+            --font-sans: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+            --font-mono: 'JetBrains Mono', monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        html {
+            scroll-behavior: smooth;
+        }
+
+        body {
+            background-color: var(--bg-page);
+            color: var(--text-primary);
+            font-family: var(--font-sans);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow-x: hidden;
+            line-height: 1.5;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        /* Top Navigation */
+        header {
+            background: rgba(11, 11, 12, 0.88);
+            backdrop-filter: blur(14px);
+            border-bottom: 1px solid var(--border-card);
+            padding: 16px 36px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+        }
+
+        .nav-left {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .logo-symbol {
+            width: 36px;
+            height: 36px;
+            border-radius: 10px;
+            background: #19191b;
+            border: 1px solid var(--border-card);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 18px;
+        }
+
+        .logo-text {
+            font-size: 19px;
+            font-weight: 800;
+            letter-spacing: -0.4px;
+            color: var(--text-primary);
+        }
+
+        .logo-text span {
+            color: var(--accent-amber);
+        }
+
+        .nav-right {
+            display: flex;
+            align-items: center;
+            gap: 24px;
+        }
+
+        .nav-tabs {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            background: #141415;
+            padding: 4px;
+            border-radius: 10px;
+            border: 1px solid var(--border-card);
+        }
+
+        .nav-tab {
+            background: transparent;
+            color: var(--text-secondary);
+            border: none;
+            padding: 7px 16px;
+            border-radius: 7px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            text-decoration: none;
+            transition: all 0.2s ease;
+        }
+
+        .nav-tab:hover {
+            color: var(--text-primary);
+        }
+
+        .nav-tab.active {
+            background: var(--accent-amber);
+            color: #0b0b0c;
+            box-shadow: 0 2px 10px rgba(245, 185, 66, 0.25);
+        }
+
+        .live-badge {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            background: var(--accent-amber-subtle);
+            border: 1px solid rgba(245, 185, 66, 0.35);
+            color: var(--accent-amber);
+            padding: 6px 14px;
+            border-radius: 20px;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.6px;
+            text-transform: uppercase;
+            transition: all 0.25s ease;
+        }
+
+        .live-badge.paused {
+            background: rgba(140, 140, 145, 0.08);
+            border-color: rgba(140, 140, 145, 0.25);
+            color: var(--text-secondary);
+        }
+
+        .live-dot {
+            width: 7px;
+            height: 7px;
+            background-color: var(--accent-amber);
+            border-radius: 50%;
+            box-shadow: 0 0 0 rgba(245, 185, 66, 0.7);
+            animation: pulse-amber 1.8s infinite;
+        }
+
+        .live-badge.paused .live-dot {
+            background-color: var(--text-muted);
+            box-shadow: none;
+            animation: none;
+        }
+
+        @keyframes pulse-amber {
+            0% { box-shadow: 0 0 0 0 rgba(245, 185, 66, 0.7); }
+            70% { box-shadow: 0 0 0 7px rgba(245, 185, 66, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(245, 185, 66, 0); }
+        }
+
+        .jacket-select {
+            width: 100%;
+            background: #1c1c1e;
+            color: #f4f4f6;
+            border: 1px solid var(--border-card);
+            border-radius: 8px;
+            padding: 8px 10px;
+            font-size: 12.5px;
+            font-family: var(--font-sans);
+            cursor: pointer;
+            outline: none;
+            transition: border-color 0.2s ease;
+        }
+
+        .jacket-select:hover, .jacket-select:focus {
+            border-color: rgba(245, 185, 66, 0.55);
+        }
+
+        .pause-btn {
+            background: #19191b;
+            border: 1px solid var(--border-card);
+            color: var(--text-secondary);
+            padding: 5px 12px;
+            border-radius: 7px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            transition: all 0.2s ease;
+        }
+
+        .pause-btn:hover {
+            color: var(--text-primary);
+            border-color: rgba(245, 185, 66, 0.4);
+        }
+
+        .pause-btn.is-paused {
+            background: var(--accent-amber-subtle);
+            color: var(--accent-amber);
+            border-color: rgba(245, 185, 66, 0.4);
+        }
+
+        .adv-toggle-btn {
+            background: #19191b;
+            border: 1px solid var(--border-card);
+            color: var(--text-secondary);
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            transition: all 0.2s ease;
+        }
+
+        .adv-toggle-btn:hover {
+            color: var(--accent-amber);
+            border-color: rgba(245, 185, 66, 0.35);
+        }
+
+        .clear-log-btn {
+            background: #19191b;
+            border: 1px solid var(--border-card);
+            color: var(--text-secondary);
+            padding: 3px 10px;
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .clear-log-btn:hover {
+            color: var(--danger-red);
+            border-color: var(--danger-red-border);
+            background: rgba(239, 68, 68, 0.08);
+        }
+
+        .current-viol-row {
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--text-secondary);
+            background: #111112;
+            border: 1px solid var(--border-card);
+            padding: 7px 12px;
+            border-radius: 8px;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.25s ease;
+        }
+
+        .current-viol-row.danger {
+            color: var(--danger-red);
+            background: var(--danger-red-bg);
+            border-color: var(--danger-red-border);
+        }
+
+        /* Main Content Container */
+        .page-content {
+            flex: 1;
+            max-width: 1680px;
+            width: 100%;
+            margin: 0 auto;
+            padding: 28px 36px 60px 36px;
+            display: flex;
+            flex-direction: column;
+            gap: 40px;
+        }
+
+        /* Top Header Intro */
+        .view-intro {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .view-intro h2 {
+            font-size: 26px;
+            font-weight: 800;
+            letter-spacing: -0.5px;
+            color: var(--text-primary);
+        }
+
+        .view-intro h2 span {
+            color: var(--accent-amber);
+        }
+
+        .view-intro p {
+            font-size: 13px;
+            color: var(--text-secondary);
+        }
+
+        /* Workspace Grid */
+        .dashboard-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 400px;
+            gap: 24px;
+            align-items: start;
+        }
+
+        @media (max-width: 1180px) {
+            .dashboard-grid {
+                grid-template-columns: minmax(0, 1fr);
+            }
+        }
+
+        /* Card Surface Base */
+        .card-surface {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border-card);
+            border-radius: var(--radius-card);
+            overflow: hidden;
+        }
+
+        /* Video Stream Left Card */
+        .video-card {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+        }
+
+        .video-card-header {
+            padding: 14px 20px;
+            border-bottom: 1px solid var(--border-card);
+            background: #111112;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+
+        .source-switch-group {
+            display: flex;
+            flex-wrap: wrap;
+            background: #0b0b0c;
+            padding: 4px;
+            border-radius: 9px;
+            border: 1px solid var(--border-card);
+            gap: 4px;
+        }
+
+        .source-btn {
+            background: transparent;
+            color: var(--text-secondary);
+            border: none;
+            padding: 6px 14px;
+            border-radius: 7px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .source-btn:hover:not(.active) {
+            color: var(--text-primary);
+        }
+
+        .source-btn.active {
+            background: var(--accent-amber);
+            color: #0b0b0c;
+            font-weight: 700;
+            box-shadow: 0 2px 8px rgba(245, 185, 66, 0.25);
+        }
+
+        .source-label {
+            font-family: var(--font-mono);
+            font-size: 12px;
+            color: var(--text-muted);
+            max-width: 240px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .video-viewport {
+            background: #050506;
+            min-height: 460px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            position: relative;
+            transition: all 0.2s ease;
+        }
+
+        @media (max-width: 768px) {
+            header {
+                padding: 12px 16px;
+                flex-wrap: wrap;
+                gap: 12px;
+            }
+            .nav-right {
+                width: 100%;
+                justify-content: space-between;
+                gap: 10px;
+            }
+            .nav-tabs {
+                overflow-x: auto;
+            }
+            .nav-tab {
+                padding: 6px 10px;
+                font-size: 12px;
+                white-space: nowrap;
+            }
+            .page-content {
+                padding: 18px 16px 40px 16px;
+                gap: 24px;
+            }
+            .video-viewport {
+                min-height: 240px;
+            }
+            .source-label {
+                max-width: 180px;
+            }
+            footer {
+                padding: 18px 16px;
+                flex-direction: column;
+                gap: 8px;
+                text-align: center;
+            }
+        }
+
+        .video-viewport.drag-over,
+        .upload-dropzone.drag-over {
+            outline: 2px dashed var(--accent-amber);
+            outline-offset: -6px;
+            background: rgba(245, 185, 66, 0.06);
+        }
+
+        .upload-panel {
+            display: none;
+            padding: 10px 16px;
+            background: #101013;
+            border-bottom: 1px solid var(--border-card);
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .upload-panel.open {
+            display: flex;
+        }
+
+        .upload-dropzone {
+            border: 1.5px dashed #34343d;
+            border-radius: 9px;
+            background: rgba(245, 185, 66, 0.025);
+            padding: 10px 14px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            transition: all 0.2s ease;
+        }
+
+        .upload-drop-info {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            min-width: 210px;
+        }
+
+        .upload-drop-title {
+            font-size: 12.5px;
+            font-weight: 700;
+            color: var(--text-primary);
+        }
+
+        .upload-drop-sub {
+            font-size: 11px;
+            color: var(--text-secondary);
+        }
+
+        .upload-drop-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex: 1;
+            justify-content: flex-end;
+            flex-wrap: wrap;
+        }
+
+        .upload-browse-btn {
+            background: var(--accent-amber);
+            color: #0b0b0c;
+            border: none;
+            padding: 7px 13px;
+            border-radius: 7px;
+            font-size: 12px;
+            font-weight: 700;
+            cursor: pointer;
+            white-space: nowrap;
+            transition: opacity 0.15s ease;
+        }
+
+        .upload-browse-btn:hover {
+            opacity: 0.9;
+        }
+
+        .upload-close-btn {
+            background: #1d1d21;
+            color: var(--text-secondary);
+            border: 1px solid var(--border-card);
+            padding: 6px 10px;
+            border-radius: 7px;
+            font-size: 12px;
+            cursor: pointer;
+        }
+
+        .upload-close-btn:hover {
+            color: var(--text-primary);
+        }
+
+        .upload-url-input {
+            flex: 1;
+            min-width: 180px;
+            max-width: 300px;
+            background: #161619;
+            border: 1px solid var(--border-card);
+            border-radius: 7px;
+            padding: 7px 11px;
+            color: var(--text-primary);
+            font-size: 11.5px;
+            font-family: var(--font-mono);
+            outline: none;
+        }
+
+        .upload-url-input:focus {
+            border-color: var(--accent-amber);
+        }
+
+        .upload-url-btn {
+            background: #232328;
+            color: var(--text-primary);
+            border: 1px solid #35353c;
+            padding: 7px 12px;
+            border-radius: 7px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+
+        .upload-url-btn:hover {
+            border-color: var(--accent-amber);
+            color: var(--accent-amber);
+        }
+
+        .upload-overlay-badge {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            background: rgba(11, 11, 12, 0.92);
+            border: 1px solid var(--accent-amber);
+            color: var(--accent-amber);
+            font-size: 12px;
+            font-weight: 700;
+            padding: 8px 16px;
+            border-radius: 8px;
+            box-shadow: 0 4px 16px rgba(0,0,0,0.6);
+            z-index: 20;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .video-stream-img {
+            width: 100%;
+            height: auto;
+            max-height: 720px;
+            object-fit: contain;
+            display: block;
+        }
+
+        /* Right Column Sidebar */
+        .sidebar-col {
+            display: flex;
+            flex-direction: column;
+            gap: 18px;
+            min-width: 0;
+        }
+
+        /* KPI Metric Cards (2x2 Grid) */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 12px;
+        }
+
+        .kpi-card {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border-card);
+            border-radius: var(--radius-card);
+            padding: 16px 18px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            transition: border-color 0.2s ease;
+        }
+
+        .kpi-header {
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+            color: var(--text-muted);
+        }
+
+        .kpi-number {
+            font-size: 32px;
+            font-weight: 800;
+            font-family: var(--font-mono);
+            letter-spacing: -1px;
+            color: var(--text-primary);
+            line-height: 1.1;
+        }
+
+        .kpi-card.violations .kpi-number {
+            color: var(--success-green);
+            transition: color 0.3s ease;
+        }
+
+        .kpi-card.violations.danger {
+            border-color: var(--danger-red-border);
+            background: rgba(239, 68, 68, 0.03);
+        }
+
+        .kpi-card.violations.danger .kpi-number {
+            color: var(--danger-red);
+        }
+
+        /* Detection Controls Card */
+        .controls-card {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border-card);
+            border-radius: var(--radius-card);
+            padding: 18px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+
+        .card-title {
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
+            color: var(--text-secondary);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .slider-wrapper {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .slider-label-row {
+            display: flex;
+            justify-content: space-between;
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--text-secondary);
+        }
+
+        .slider-value-pill {
+            font-family: var(--font-mono);
+            font-size: 12px;
+            color: var(--accent-amber);
+            background: var(--accent-amber-subtle);
+            padding: 1px 7px;
+            border-radius: 5px;
+            border: 1px solid rgba(245, 185, 66, 0.2);
+        }
+
+        input[type="range"] {
+            -webkit-appearance: none;
+            width: 100%;
+            height: 6px;
+            background: #232325;
+            border-radius: 3px;
+            outline: none;
+        }
+
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            background: var(--accent-amber);
+            cursor: pointer;
+            box-shadow: 0 0 10px rgba(245, 185, 66, 0.6);
+            transition: transform 0.1s ease;
+        }
+
+        input[type="range"]::-webkit-slider-thumb:hover {
+            transform: scale(1.15);
+        }
+
+        .toggle-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 13px;
+            font-weight: 500;
+            color: var(--text-secondary);
+        }
+
+        .toggle-switch {
+            position: relative;
+            display: inline-block;
+            width: 38px;
+            height: 22px;
+        }
+
+        .toggle-switch input {
+            opacity: 0;
+            width: 0;
+            height: 0;
+        }
+
+        .slider-round {
+            position: absolute;
+            cursor: pointer;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background-color: #232325;
+            border-radius: 22px;
+            transition: 0.25s;
+        }
+
+        .slider-round:before {
+            position: absolute;
+            content: "";
+            height: 16px;
+            width: 16px;
+            left: 3px;
+            bottom: 3px;
+            background-color: #f4f4f6;
+            border-radius: 50%;
+            transition: 0.25s;
+        }
+
+        input:checked + .slider-round {
+            background-color: var(--accent-amber);
+        }
+
+        input:checked + .slider-round:before {
+            transform: translateX(16px);
+            background-color: #0b0b0c;
+        }
+
+        /* Violation Log Card */
+        .log-card {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border-card);
+            border-radius: var(--radius-card);
+            padding: 18px;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            min-height: 280px;
+            max-height: 380px;
+        }
+
+        .log-feed-list {
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            padding-right: 4px;
+        }
+
+        .log-feed-list::-webkit-scrollbar {
+            width: 4px;
+        }
+
+        .log-feed-list::-webkit-scrollbar-thumb {
+            background: var(--border-card);
+            border-radius: 4px;
+        }
+
+        .log-item {
+            background: #111112;
+            border: 1px solid var(--border-card);
+            border-left: 3px solid var(--danger-red);
+            border-radius: 8px;
+            padding: 10px 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            animation: fadeIn 0.2s ease;
+        }
+
+        .log-item.resolved {
+            border-left-color: var(--success-green);
+            opacity: 0.72;
+        }
+
+        .log-status-pill {
+            font-family: var(--font-mono);
+            font-size: 10px;
+            font-weight: 700;
+            padding: 2px 7px;
+            border-radius: 10px;
+            letter-spacing: 0.3px;
+        }
+
+        .log-status-pill.active {
+            color: var(--danger-red);
+            background: var(--danger-red-bg);
+            border: 1px solid var(--danger-red-border);
+        }
+
+        .log-status-pill.resolved {
+            color: var(--success-green);
+            background: var(--success-green-bg);
+            border: 1px solid var(--success-green-border);
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(-4px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .log-item-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+
+        .log-worker-tag {
+            font-size: 13px;
+            font-weight: 700;
+            color: var(--text-primary);
+        }
+
+        .log-missing-pills {
+            display: flex;
+            gap: 6px;
+        }
+
+        .pill-missing {
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--danger-red);
+            background: var(--danger-red-bg);
+            border: 1px solid var(--danger-red-border);
+            padding: 1px 8px;
+            border-radius: 12px;
+        }
+
+        .log-item-time {
+            font-family: var(--font-mono);
+            font-size: 11px;
+            color: var(--text-muted);
+        }
+
+        .log-suggestion {
+            font-size: 12px;
+            color: var(--text-secondary);
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .log-suggestion::before {
+            content: "↳";
+            color: var(--accent-amber);
+            font-weight: bold;
+        }
+
+        .compliant-state-card {
+            background: var(--success-green-bg);
+            border: 1px solid var(--success-green-border);
+            border-radius: 10px;
+            padding: 24px 16px;
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .compliant-state-icon {
+            font-size: 26px;
+        }
+
+        .compliant-state-title {
+            color: var(--success-green);
+            font-size: 14px;
+            font-weight: 700;
+            letter-spacing: -0.2px;
+        }
+
+        .compliant-state-desc {
+            font-size: 12px;
+            color: var(--text-secondary);
+            max-width: 260px;
+        }
+
+        /* How It Works Section */
+        .section-container {
+            margin-top: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+            scroll-margin-top: 90px;
+        }
+
+        .section-header {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .section-header h3 {
+            font-size: 22px;
+            font-weight: 800;
+            letter-spacing: -0.4px;
+            color: var(--text-primary);
+        }
+
+        .section-header h3 span {
+            color: var(--accent-amber);
+        }
+
+        .section-header p {
+            font-size: 13px;
+            color: var(--text-secondary);
+        }
+
+        .how-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 16px;
+        }
+
+        @media (max-width: 960px) {
+            .how-grid {
+                grid-template-columns: repeat(2, 1fr);
+            }
+        }
+
+        @media (max-width: 600px) {
+            .how-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .step-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-card);
+            border-radius: var(--radius-card);
+            padding: 22px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            position: relative;
+        }
+
+        .step-num {
+            font-size: 11px;
+            font-weight: 700;
+            font-family: var(--font-mono);
+            color: var(--accent-amber);
+            background: var(--accent-amber-subtle);
+            border: 1px solid rgba(245, 185, 66, 0.25);
+            width: fit-content;
+            padding: 3px 9px;
+            border-radius: 6px;
+        }
+
+        .step-title {
+            font-size: 16px;
+            font-weight: 700;
+            color: var(--text-primary);
+        }
+
+        .step-desc {
+            font-size: 13px;
+            color: var(--text-secondary);
+            line-height: 1.5;
+        }
+
+        /* FAQ Accordion Section */
+        .faq-accordion {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            max-width: 1000px;
+        }
+
+        .faq-item {
+            background: var(--bg-card);
+            border: 1px solid var(--border-card);
+            border-radius: var(--radius-card);
+            overflow: hidden;
+            transition: border-color 0.2s ease;
+        }
+
+        .faq-item.open {
+            border-color: rgba(245, 185, 66, 0.35);
+        }
+
+        .faq-trigger {
+            width: 100%;
+            background: transparent;
+            border: none;
+            padding: 18px 22px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            cursor: pointer;
+            text-align: left;
+            color: var(--text-primary);
+            font-size: 15px;
+            font-weight: 600;
+            font-family: var(--font-sans);
+        }
+
+        .faq-trigger:hover {
+            color: var(--accent-amber);
+        }
+
+        .faq-icon {
+            font-size: 18px;
+            color: var(--accent-amber);
+            transition: transform 0.25s ease;
+        }
+
+        .faq-item.open .faq-icon {
+            transform: rotate(45deg);
+        }
+
+        .faq-body {
+            max-height: 0;
+            overflow: hidden;
+            transition: max-height 0.3s ease, padding 0.3s ease;
+            padding: 0 22px;
+            font-size: 13.5px;
+            color: var(--text-secondary);
+            line-height: 1.6;
+        }
+
+        .faq-item.open .faq-body {
+            max-height: 320px;
+            padding: 0 22px 18px 22px;
+        }
+
+        /* Footer */
+        footer {
+            border-top: 1px solid var(--border-card);
+            padding: 24px 36px;
+            margin-top: auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 12px;
+            color: var(--text-muted);
+            background: #0b0b0c;
+        }
+
+        footer a {
+            color: var(--text-secondary);
+            text-decoration: none;
+        }
+
+        footer a:hover {
+            color: var(--accent-amber);
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Top Navigation -->
+    <header>
+        <div class="nav-left">
+            <div class="logo-symbol">🛡️</div>
+            <div class="logo-text">Kora <span>AI</span></div>
+        </div>
+
+        <div class="nav-right">
+            <nav class="nav-tabs">
+                <a href="#dashboard" class="nav-tab active" id="tab-nav-dashboard" onclick="selectTab('dashboard')">Dashboard</a>
+                <a href="#how-it-works" class="nav-tab" id="tab-nav-how" onclick="selectTab('how')">How it works</a>
+                <a href="#faq" class="nav-tab" id="tab-nav-faq" onclick="selectTab('faq')">FAQ</a>
+            </nav>
+
+            <div class="live-badge" id="live-indicator-badge">
+                <span class="live-dot" id="live-indicator-dot"></span>
+                <span id="live-indicator-text">LIVE</span>
+            </div>
+        </div>
+    </header>
+
+    <!-- Main Container -->
+    <div class="page-content">
+
+        <!-- Top Intro -->
+        <div class="view-intro" id="dashboard">
+            <h2>Live <span>Workplace Safety</span> Surveillance</h2>
+            <p>Real-time PPE compliance verification with local event logging and human review.</p>
+        </div>
+
+        <!-- 2-Column Dashboard Layout -->
+        <div class="dashboard-grid">
+
+            <!-- Left: Video Stream Card -->
+            <div class="card-surface video-card">
+                <div class="video-card-header">
+                    <div class="source-switch-group">
+                        <button class="source-btn active" id="btn-cam" onclick="setSource('webcam')">
+                            📷 Live Camera
+                        </button>
+                        <button class="source-btn" id="btn-demo" onclick="setSource('video')">
+                            🎬 Demo Video
+                        </button>
+                        <button class="source-btn" id="btn-upload" type="button" onclick="toggleUploadPanel()">
+                            📁 Upload Media
+                        </button>
+                        <input type="file" id="media-upload" accept="image/*,video/*" style="display:none" onchange="handleFileUpload(event)">
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                        <button class="pause-btn" id="pause-btn" type="button" onclick="togglePause()">⏸ Pause</button>
+                        <div class="source-label" id="source-indicator">Source: Live Camera (0)</div>
+                    </div>
+                </div>
+
+                <div class="upload-panel open" id="upload-panel">
+                    <div class="upload-dropzone" id="upload-dropzone" ondragover="handleDragOver(event, 'upload-dropzone')" ondragleave="handleDragLeave(event, 'upload-dropzone')" ondrop="handleDrop(event, 'upload-dropzone')">
+                        <div class="upload-drop-info">
+                            <span class="upload-drop-title">⬇ Drag &amp; Drop Image / Video / Web Photo</span>
+                            <span class="upload-drop-sub">Works with PC files, Chrome images, Ctrl+V paste &amp; URLs</span>
+                        </div>
+                        <div class="upload-drop-actions">
+                            <input type="text" id="image-url-input" class="upload-url-input" placeholder="Paste image URL (https://...)" onkeydown="if (event.key === 'Enter') submitImageUrl();">
+                            <button type="button" class="upload-url-btn" onclick="submitImageUrl()">Detect URL</button>
+                            <button type="button" class="upload-browse-btn" onclick="document.getElementById('media-upload').click()">📂 Browse File</button>
+                            <button type="button" class="upload-close-btn" onclick="toggleUploadPanel(false)" title="Collapse Upload Dock">▴</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="video-viewport" id="drop-area" ondragover="handleDragOver(event, 'drop-area')" ondragleave="handleDragLeave(event, 'drop-area')" ondrop="handleDrop(event, 'drop-area')">
+                    <img id="video-stream-img" src="/video_feed" class="video-stream-img" alt="Real-time AI PPE Detection Stream" draggable="false" onerror="handleStreamError(this)">
+                    <div id="upload-status" class="upload-overlay-badge" style="display:none;">Analyzing Media...</div>
+                </div>
+            </div>
+
+            <!-- Right: KPI Cards, Controls, Violation Feed -->
+            <div class="sidebar-col">
+
+                <!-- 4 KPI Cards -->
+                <div class="kpi-grid">
+                    <div class="kpi-card">
+                        <span class="kpi-header">👷 Active Workers</span>
+                        <span class="kpi-number" id="kpi-workers">0</span>
+                    </div>
+
+                    <div class="kpi-card violations" id="kpi-viol-card">
+                        <span class="kpi-header">🚨 Violations</span>
+                        <span class="kpi-number" id="kpi-violations">0</span>
+                    </div>
+
+                    <div class="kpi-card">
+                        <span class="kpi-header">⚡ Inference FPS</span>
+                        <span class="kpi-number" id="kpi-fps">0.0</span>
+                    </div>
+
+                    <div class="kpi-card">
+                        <span class="kpi-header">⏱️ Latency</span>
+                        <span class="kpi-number" id="kpi-latency">0ms</span>
+                    </div>
+                </div>
+
+                <!-- Detection Controls Card (Advanced Collapsed Panel) -->
+                <div class="controls-card">
+                    <div class="card-title" onclick="toggleAdvanced()" style="cursor: pointer; user-select: none;">
+                        <span>Detection Controls</span>
+                        <button class="adv-toggle-btn" id="adv-toggle-btn" type="button">
+                            <span>Advanced</span>
+                            <span id="adv-arrow">▾</span>
+                        </button>
+                    </div>
+
+                    <div style="display: flex; flex-direction: column; gap: 6px; margin-top: 2px;">
+                        <div class="slider-label-row" style="font-size: 12.5px; color: var(--text-secondary);">
+                            <span>Jacket / Vest Policy</span>
+                        </div>
+                        <select id="jacket-mode-select" class="jacket-select" onchange="updateJacketMode(this.value)">
+                            <option value="smart" selected>Smart (Reflective &amp; Multi-Color Jackets)</option>
+                            <option value="allow_dark">Allow Plain Black / Dark Site Jackets</option>
+                            <option value="strict">Strict Neon Safety Vest Only</option>
+                        </select>
+                    </div>
+
+                    <div id="advanced-panel" style="display: none; flex-direction: column; gap: 14px; margin-top: 8px;">
+                        <div class="slider-wrapper">
+                            <div class="slider-label-row">
+                                <span>Confidence Threshold</span>
+                                <span class="slider-value-pill" id="conf-val">35%</span>
+                            </div>
+                            <input type="range" id="conf-slider" min="15" max="85" value="35" oninput="updateConfidence(this.value)">
+                        </div>
+
+                        <div class="toggle-row">
+                            <span>Show Head & Torso Regions</span>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="debug-toggle" onchange="updateDebug(this.checked)">
+                                <span class="slider-round"></span>
+                            </label>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Live Violation Log -->
+                <div class="log-card">
+                    <div class="card-title">
+                        <span>Live Violation Log</span>
+                        <button class="clear-log-btn" type="button" onclick="clearViolationLog()">Clear</button>
+                    </div>
+
+                    <div class="current-viol-row" id="current-viol-status">0 Active Violations</div>
+
+                    <div class="log-feed-list" id="event-feed">
+                        <div class="compliant-state-card" id="compliant-banner">
+                            <div class="compliant-state-icon">✓</div>
+                            <div class="compliant-state-title">PPE Compliant</div>
+                            <div class="compliant-state-desc">All detected workers are properly equipped with required safety gear.</div>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+
+        </div>
+
+        <!-- How It Works Section -->
+        <section class="section-container" id="how-it-works">
+            <div class="section-header">
+                <h3>How It <span>Works</span></h3>
+                <p>Four-stage pipeline engineered for high-precision inference and temporal stability.</p>
+            </div>
+
+            <div class="how-grid">
+                <div class="step-card">
+                    <span class="step-num">01 / DETECT</span>
+                    <h4 class="step-title">Neural Detection</h4>
+                    <p class="step-desc">YOLO11 deep learning detects workers and PPE; measured performance depends on the selected model and hardware.</p>
+                </div>
+
+                <div class="step-card">
+                    <span class="step-num">02 / TRACK</span>
+                    <h4 class="step-title">ByteTrack &amp; Position Memory</h4>
+                    <p class="step-desc">Tracks worker IDs and extrapolates velocity across skipped or back-facing frames up to 15 frames without ID loss.</p>
+                </div>
+
+                <div class="step-card">
+                    <span class="step-num">03 / MATCH</span>
+                    <h4 class="step-title">Anatomic &amp; Jacket Verification</h4>
+                    <p class="step-desc">Hungarian matching assigns helmets/vests 1-to-1 to head/torso regions and verifies reflective safety bands on dark jackets.</p>
+                </div>
+
+                <div class="step-card">
+                    <span class="step-num">04 / ALERT</span>
+                    <h4 class="step-title">Hysteresis Smoothing</h4>
+                    <p class="step-desc">A 5-frame temporal state machine filters transient occlusions, triggering alerts only for persistent safety violations.</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- FAQ Section -->
+        <section class="section-container" id="faq">
+            <div class="section-header">
+                <h3>Frequently Asked <span>Questions</span></h3>
+                <p>Common questions regarding architecture, false alarm mitigation, and privacy safeguards.</p>
+            </div>
+
+            <div class="faq-accordion">
+                <div class="faq-item open">
+                    <button class="faq-trigger" onclick="toggleFaq(this)">
+                        <span>What does it detect?</span>
+                        <span class="faq-icon">+</span>
+                    </button>
+                    <div class="faq-body">
+                        The system detects industrial workers (including back-facing and bending poses), safety hard hats, and both standard neon safety vests and dark/multi-color reflective safety jackets. It anatomically verifies PPE is worn on the person rather than carried.
+                    </div>
+                </div>
+
+                <div class="faq-item">
+                    <button class="faq-trigger" onclick="toggleFaq(this)">
+                        <span>How are false alarms reduced?</span>
+                        <span class="faq-icon">+</span>
+                    </button>
+                    <div class="faq-body">
+                        Instead of raising alerts on a single bad frame, Kora uses a 5-frame hysteresis state machine. A violation is only confirmed if 3 out of 5 consecutive frames show missing PPE, preventing flickering from head turns or passing equipment.
+                    </div>
+                </div>
+
+                <div class="faq-item">
+                    <button class="faq-trigger" onclick="toggleFaq(this)">
+                        <span>What are the operational limits?</span>
+                        <span class="faq-icon">+</span>
+                    </button>
+                    <div class="faq-body">
+                        Extreme distances (workers under 40 pixels in height), heavy motion blur, or near-total physical occlusion of the torso will temporarily lower detection confidence. Optimum performance is achieved at 640p to 1080p camera placement.
+                    </div>
+                </div>
+
+                <div class="faq-item">
+                    <button class="faq-trigger" onclick="toggleFaq(this)">
+                        <span>Is data stored on disk?</span>
+                        <span class="faq-icon">+</span>
+                    </button>
+                    <div class="faq-body">
+                        Uploaded media is processed locally. The application streams frames to the browser and may write optional violation logs or snapshots according to the active configuration.
+                    </div>
+                </div>
+            </div>
+        </section>
+
+    </div>
+
+    <!-- Minimal Footer -->
+    <footer>
+        <div>Kora — Minimalist PPE Safety Intelligence</div>
+        <div>YOLO11 &bull; ByteTrack &bull; Hungarian Association</div>
+    </footer>
+
+    <!-- Client-side Logic -->
+    <script>
+        function escapeHtml(text) {
+            return String(text || '').replace(/[&<>"']/g, c => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            })[c]);
+        }
+
+        function handleStreamError(img) {
+            if (!img) return;
+            setTimeout(() => {
+                img.src = '/video_feed?t=' + Date.now();
+            }, 1500);
+        }
+
+        function refreshVideoFeed() {
+            const img = document.getElementById('video-stream-img');
+            if (img) {
+                img.src = '/video_feed?t=' + Date.now();
+            }
+        }
+
+        function selectTab(name) {
+            document.querySelectorAll('.nav-tab').forEach(t => t.classList.remove('active'));
+            const el = document.getElementById('tab-nav-' + name);
+            if (el) el.classList.add('active');
+        }
+
+        function toggleFaq(button) {
+            const item = button.parentElement;
+            item.classList.toggle('open');
+        }
+
+        function getSuggestion(violationText) {
+            const v = (violationText || '').toLowerCase();
+            const hasHelmet = v.includes('helmet') || v.includes('hardhat');
+            const hasVest = v.includes('vest');
+
+            if (hasHelmet && hasVest) {
+                return 'Stop work: wear hard hat and safety vest';
+            } else if (hasHelmet) {
+                return 'Wear a hard hat before entering the work area';
+            } else if (hasVest) {
+                return 'Put on a high-visibility safety vest';
+            }
+            return 'Ensure compliance with mandatory PPE regulations';
+        }
+
+        function getMissingPills(violationText) {
+            const v = (violationText || '').toLowerCase();
+            const pills = [];
+            if (v.includes('helmet') || v.includes('hardhat')) {
+                pills.push('<span class="pill-missing">No Helmet</span>');
+            }
+            if (v.includes('vest')) {
+                pills.push('<span class="pill-missing">No Vest</span>');
+            }
+            if (pills.length === 0) {
+                pills.push(`<span class="pill-missing">${escapeHtml(violationText)}</span>`);
+            }
+            return pills.join(' ');
+        }
+
+        function toggleAdvanced() {
+            const panel = document.getElementById('advanced-panel');
+            const arrow = document.getElementById('adv-arrow');
+            if (!panel) return;
+            const isHidden = panel.style.display === 'none';
+            panel.style.display = isHidden ? 'flex' : 'none';
+            if (arrow) arrow.innerText = isHidden ? '▴' : '▾';
+        }
+
+        function updateLiveBadge(isRunning) {
+            const badge = document.getElementById('live-indicator-badge');
+            const text = document.getElementById('live-indicator-text');
+            if (!badge || !text) return;
+            if (isRunning) {
+                badge.classList.remove('paused');
+                text.innerText = 'LIVE';
+            } else {
+                badge.classList.add('paused');
+                text.innerText = 'PAUSED';
+            }
+        }
+
+        async function fetchStats() {
+            try {
+                const res = await fetch('/api/stats');
+                if (!res.ok) {
+                    updateLiveBadge(false);
+                    return;
+                }
+                const data = await res.json();
+
+                document.getElementById('kpi-workers').innerText = data.workers;
+
+                const violEl = document.getElementById('kpi-violations');
+                const violCard = document.getElementById('kpi-viol-card');
+                violEl.innerText = data.violations;
+
+                if (data.violations > 0) {
+                    violCard.classList.add('danger');
+                } else {
+                    violCard.classList.remove('danger');
+                }
+
+                // Update "N Active Violation(s)" grammar & indicator
+                const currentStatusEl = document.getElementById('current-viol-status');
+                if (currentStatusEl) {
+                    const count = Number(data.violations || 0);
+                    currentStatusEl.innerText = count === 1 ? '1 Active Violation' : count + ' Active Violations';
+                    if (count > 0) {
+                        currentStatusEl.classList.add('danger');
+                    } else {
+                        currentStatusEl.classList.remove('danger');
+                    }
+                }
+
+                document.getElementById('kpi-fps').innerText = Number(data.fps || 0).toFixed(1);
+                document.getElementById('kpi-latency').innerText = Number(data.latency_ms || 0).toFixed(1) + 'ms';
+                document.getElementById('source-indicator').innerText = 'Source: ' + (data.source || '');
+
+                // Sync source selector buttons cleanly (handles webcam->demo fallback on boot)
+                const btnCam = document.getElementById('btn-cam');
+                const btnDemo = document.getElementById('btn-demo');
+                const btnUpload = document.getElementById('btn-upload');
+                if (data.mode === 'image' || (data.source && !data.is_webcam && data.source !== 'sample.mp4')) {
+                    if (btnCam) btnCam.classList.remove('active');
+                    if (btnDemo) btnDemo.classList.remove('active');
+                    if (btnUpload) btnUpload.classList.add('active');
+                } else {
+                    if (btnCam) btnCam.classList.toggle('active', Boolean(data.is_webcam));
+                    if (btnDemo) btnDemo.classList.toggle('active', !Boolean(data.is_webcam));
+                    if (btnUpload) {
+                        btnUpload.classList.remove('active');
+                        btnUpload.innerHTML = '📁 Upload Media';
+                    }
+                }
+
+                // Sync Jacket Mode select if updated externally
+                const jSelect = document.getElementById('jacket-mode-select');
+                if (jSelect && data.jacket_mode && jSelect.value !== data.jacket_mode) {
+                    jSelect.value = data.jacket_mode;
+                }
+
+                // Sync Pause button & LIVE badge
+                const isPaused = Boolean(data.paused);
+                const pauseBtn = document.getElementById('pause-btn');
+                if (pauseBtn) {
+                    pauseBtn.classList.toggle('is-paused', isPaused);
+                    pauseBtn.innerText = isPaused ? '▶ Resume' : '⏸ Pause';
+                }
+                updateLiveBadge(!isPaused && data.mode !== 'image');
+            } catch (err) {
+                updateLiveBadge(false);
+            }
+        }
+
+        let uiEvents = [];
+
+        function formatDuration(sec) {
+            const s = Math.max(0, Number(sec || 0));
+            if (s < 60) return s + 's';
+            const m = Math.floor(s / 60);
+            const r = s % 60;
+            return m + 'm ' + r + 's';
+        }
+
+        async function fetchEvents() {
+            try {
+                const res = await fetch('/api/events');
+                const events = await res.json();
+                if (!Array.isArray(events)) return;
+                uiEvents = events.slice(0, 10);
+                renderEvents();
+            } catch (err) {}
+        }
+
+        function renderEvents() {
+            const container = document.getElementById('event-feed');
+            if (!container) return;
+
+            if (uiEvents.length === 0) {
+                const workersEl = document.getElementById('kpi-workers');
+                const workersCount = workersEl ? parseInt(workersEl.innerText || '0', 10) : 0;
+
+                if (workersCount === 0) {
+                    container.innerHTML = `
+                        <div class="compliant-state-card" id="compliant-banner" style="background: rgba(140, 140, 145, 0.06); border-color: var(--border-card);">
+                            <div class="compliant-state-icon" style="color: var(--text-muted);">👥</div>
+                            <div class="compliant-state-title" style="color: var(--text-secondary);">No Workers Detected</div>
+                            <div class="compliant-state-desc">Frame or image contains no active personnel to inspect.</div>
+                        </div>
+                    `;
+                } else {
+                    container.innerHTML = `
+                        <div class="compliant-state-card" id="compliant-banner">
+                            <div class="compliant-state-icon">✓</div>
+                            <div class="compliant-state-title">PPE Compliant</div>
+                            <div class="compliant-state-desc">All detected workers are properly equipped with required safety gear.</div>
+                        </div>
+                    `;
+                }
+                return;
+            }
+
+            container.innerHTML = uiEvents.map(e => {
+                const isResolved = e.status === 'resolved';
+                const dur = formatDuration(e.duration_s);
+                const statusBadge = isResolved
+                    ? `<span class="log-status-pill resolved">RESOLVED · ${dur}</span>`
+                    : `<span class="log-status-pill active">ACTIVE · ${dur}</span>`;
+                const timeRange = (e.first_seen && e.first_seen !== e.time)
+                    ? `${e.first_seen} → ${e.time}`
+                    : (e.time || '');
+                const suggestion = isResolved
+                    ? 'Violation cleared (PPE worn or left view)'
+                    : getSuggestion(e.violation);
+                const pills = getMissingPills(e.violation);
+                return `
+                    <div class="log-item${isResolved ? ' resolved' : ''}">
+                        <div class="log-item-top">
+                            <span class="log-worker-tag">${escapeHtml(e.worker)}</span>
+                            ${statusBadge}
+                            <span class="log-item-time">${escapeHtml(timeRange)}</span>
+                        </div>
+                        <div class="log-missing-pills">${pills}</div>
+                        <div class="log-suggestion">${escapeHtml(suggestion)}</div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function clearViolationLog() {
+            uiEvents = [];
+            renderEvents();
+            try {
+                await fetch('/api/clear_events', { method: 'POST' });
+            } catch (err) {}
+        }
+
+        async function togglePause() {
+            const res = await fetch('/api/toggle_pause', { method: 'POST' });
+            if (res.ok) {
+                await fetchStats();
+            }
+        }
+
+        function toggleUploadPanel(forceState) {
+            const panel = document.getElementById('upload-panel');
+            if (!panel) return;
+            const nextState = typeof forceState === 'boolean' ? forceState : !panel.classList.contains('open');
+            panel.classList.toggle('open', nextState);
+        }
+
+        async function setSource(type) {
+            const isWebcam = type === 'webcam';
+            uiEvents = [];
+            renderEvents();
+
+            document.getElementById('btn-cam').classList.toggle('active', isWebcam);
+            document.getElementById('btn-demo').classList.toggle('active', !isWebcam);
+            const btnUpload = document.getElementById('btn-upload');
+            if (btnUpload) {
+                btnUpload.classList.remove('active');
+                btnUpload.innerText = '📁 Upload Media';
+            }
+
+            await fetch('/api/set_source', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ is_webcam: isWebcam, video: 'sample.mp4' })
+            });
+            refreshVideoFeed();
+            fetchStats();
+            fetchEvents();
+        }
+
+        async function applyUploadSuccess(result, fallbackName) {
+            const displayName = result.source || fallbackName || 'Uploaded Media';
+            uiEvents = [];
+            document.getElementById('btn-cam').classList.remove('active');
+            document.getElementById('btn-demo').classList.remove('active');
+            const btnUpload = document.getElementById('btn-upload');
+            if (btnUpload) {
+                btnUpload.classList.add('active');
+                btnUpload.innerText = '📁 ' + (displayName.length > 16 ? displayName.substring(0, 14) + '...' : displayName);
+            }
+            document.getElementById('source-indicator').innerText = 'Source: ' + displayName;
+            renderEvents();
+            refreshVideoFeed();
+            await fetchStats();
+            await fetchEvents();
+        }
+
+        async function handleFileUpload(event) {
+            const file = event.target.files[0];
+            event.target.value = '';
+            if (!file) return;
+            await uploadFile(file);
+        }
+
+        async function uploadFile(file) {
+            const fileName = file.name && file.name.trim() ? file.name : 'pasted_image.png';
+            const formData = new FormData();
+            formData.append('file', file, fileName);
+
+            const statusEl = document.getElementById('upload-status');
+            if (statusEl) {
+                statusEl.innerText = 'Analyzing ' + fileName + '...';
+                statusEl.style.display = 'flex';
+            }
+
+            try {
+                const res = await fetch('/api/upload', {
+                    method: 'POST',
+                    body: formData
+                });
+                const result = await res.json();
+                if (result.status === 'ok') {
+                    await applyUploadSuccess(result, fileName);
+                } else {
+                    alert('Upload Error: ' + (result.message || 'Detection failed'));
+                }
+            } catch (err) {
+                alert('Upload Error: ' + err.message);
+            } finally {
+                if (statusEl) {
+                    setTimeout(() => { statusEl.style.display = 'none'; }, 1200);
+                }
+            }
+        }
+
+        async function submitImageUrl() {
+            const input = document.getElementById('image-url-input');
+            if (!input) return;
+            const url = input.value.trim();
+            if (!url) return;
+            await uploadImageUrl(url);
+        }
+
+        async function uploadImageUrl(url) {
+            const statusEl = document.getElementById('upload-status');
+            if (statusEl) {
+                statusEl.innerText = 'Fetching & analyzing internet image...';
+                statusEl.style.display = 'flex';
+            }
+
+            try {
+                const res = await fetch('/api/upload_url', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url: url })
+                });
+                const result = await res.json();
+                if (result.status === 'ok') {
+                    const input = document.getElementById('image-url-input');
+                    if (input) input.value = '';
+                    await applyUploadSuccess(result, 'internet_image');
+                } else {
+                    alert('URL Detection Error: ' + (result.message || 'Could not detect image'));
+                }
+            } catch (err) {
+                alert('URL Detection Error: ' + err.message);
+            } finally {
+                if (statusEl) {
+                    setTimeout(() => { statusEl.style.display = 'none'; }, 1200);
+                }
+            }
+        }
+
+        function extractUrlFromDataTransfer(dt) {
+            if (!dt) return '';
+            const uriList = dt.getData('text/uri-list') || '';
+            for (const line of uriList.split(/\r?\n/)) {
+                const trimmed = line.trim();
+                if (trimmed && !trimmed.startsWith('#')) {
+                    return trimmed;
+                }
+            }
+            const html = dt.getData('text/html') || '';
+            if (html) {
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                const img = doc.querySelector('img');
+                if (img) {
+                    const src = (img.getAttribute('src') || img.getAttribute('data-src') || '').trim();
+                    if (src) return src;
+                }
+                const link = doc.querySelector('a');
+                if (link && link.getAttribute('href')) {
+                    return link.getAttribute('href').trim();
+                }
+            }
+            const text = (dt.getData('text/plain') || '').trim();
+            if (/^(https?:\/\/|data:image\/)/i.test(text)) {
+                return text;
+            }
+            return '';
+        }
+
+        async function handleDataTransfer(dt) {
+            if (!dt) return;
+            if (dt.files && dt.files.length > 0) {
+                await uploadFile(dt.files[0]);
+                return;
+            }
+            if (dt.items) {
+                for (const item of dt.items) {
+                    if (item.kind === 'file') {
+                        const blob = item.getAsFile();
+                        if (blob) {
+                            await uploadFile(blob);
+                            return;
+                        }
+                    }
+                }
+            }
+            const url = extractUrlFromDataTransfer(dt);
+            if (url) {
+                await uploadImageUrl(url);
+            }
+        }
+
+        function handleDragOver(e, targetId) {
+            e.preventDefault();
+            const el = document.getElementById(targetId || 'drop-area');
+            if (el) el.classList.add('drag-over');
+        }
+
+        function handleDragLeave(e, targetId) {
+            e.preventDefault();
+            if (e.relatedTarget && e.currentTarget && e.currentTarget.contains(e.relatedTarget)) {
+                return;
+            }
+            const el = document.getElementById(targetId || 'drop-area');
+            if (el) el.classList.remove('drag-over');
+        }
+
+        function handleDrop(e, targetId) {
+            e.preventDefault();
+            const el = document.getElementById(targetId || 'drop-area');
+            if (el) el.classList.remove('drag-over');
+            handleDataTransfer(e.dataTransfer);
+        }
+
+        document.addEventListener('paste', async (e) => {
+            const dt = e.clipboardData;
+            if (!dt) return;
+            const hasImageItem = Array.from(dt.items || []).some((it) => it.kind === 'file' && it.type.startsWith('image/'));
+            if (hasImageItem) {
+                e.preventDefault();
+                await handleDataTransfer(dt);
+                return;
+            }
+            if (document.activeElement && document.activeElement.id === 'image-url-input') {
+                return;
+            }
+            const text = (dt.getData('text/plain') || '').trim();
+            if (/^(https?:\/\/|data:image\/)/i.test(text)) {
+                e.preventDefault();
+                await uploadImageUrl(text);
+            }
+        });
+
+        async function updateConfidence(val) {
+            document.getElementById('conf-val').innerText = val + '%';
+            await fetch('/api/set_conf', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ confidence: val / 100.0 })
+            });
+        }
+
+        async function updateDebug(val) {
+            await fetch('/api/set_debug', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ show_debug: val })
+            });
+        }
+
+        async function updateJacketMode(val) {
+            await fetch('/api/set_jacket_mode', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jacket_mode: val })
+            });
+            fetchStats();
+        }
+
+        // Poll stats every 500ms and events every 1.5s
+        setInterval(fetchStats, 500);
+        setInterval(fetchEvents, 1500);
+        fetchStats();
+        fetchEvents();
+    </script>
+</body>
+</html>
+"""
+
+# ==================== FLASK ROUTES ====================
+@app.route("/")
+def index():
+    return render_template_string(HTML_PAGE)
+
+@app.route("/video_feed")
+def video_feed():
+    return Response(manager.generate_frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+@app.route("/api/stats")
+def api_stats():
+    return jsonify(manager.latest_stats)
+
+@app.route("/api/events")
+def api_events():
+    with manager.lock:
+        return jsonify(list(manager.recent_events))
+
+
+@app.route("/api/clear_events", methods=["POST"])
+def api_clear_events():
+    manager.clear_events()
+    return jsonify({"status": "ok"})
+
+@app.route("/api/set_source", methods=["POST"])
+def api_set_source():
+    data = request.get_json() or {}
+    manager.switch_source(is_webcam=bool(data.get("is_webcam", False)), video_name=data.get("video", "sample.mp4"))
+    return jsonify({"status": "ok"})
+
+@app.route("/api/upload", methods=["POST"])
+def api_upload():
+    if "file" not in request.files:
+        return jsonify({"status": "error", "message": "No file uploaded"}), 400
+    file = request.files["file"]
+    if not file:
+        return jsonify({"status": "error", "message": "Empty upload"}), 400
+
+    filename = file.filename or "uploaded_image.png"
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    mimetype = (file.mimetype or "").lower()
+    image_exts = {"jpg", "jpeg", "png", "bmp", "webp", "jfif", "gif", "tif", "tiff"}
+    video_exts = {"mp4", "avi", "mov", "mkv", "webm", "m4v"}
+
+    file_bytes = file.read()
+    if ext in video_exts or mimetype.startswith("video/"):
+        ok, msg = manager.process_uploaded_video(file_bytes, filename=filename)
+        if not ok:
+            return jsonify({"status": "error", "message": msg}), 400
+        return jsonify({"status": "ok", "type": "video", "source": filename})
+    elif ext in image_exts or mimetype.startswith("image/") or _decode_image_bytes(file_bytes) is not None:
+        ok, msg = manager.process_image(file_bytes, filename=filename)
+        if not ok:
+            return jsonify({"status": "error", "message": msg}), 400
+        return jsonify({"status": "ok", "type": "image", "source": filename})
+    else:
+        return jsonify({"status": "error", "message": f"Unsupported format (.{ext}). Please upload an image or video."}), 400
+
+
+@app.route("/api/upload_url", methods=["POST"])
+def api_upload_url():
+    data = request.get_json(silent=True) or {}
+    raw_url = str(data.get("url", "")).strip()
+    try:
+        img_bytes, filename = _fetch_url_image(raw_url)
+    except ValueError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
+
+    ok, msg = manager.process_image(img_bytes, filename=filename)
+    if not ok:
+        return jsonify({"status": "error", "message": msg}), 400
+    return jsonify({"status": "ok", "type": "image", "source": filename})
+
+@app.route("/api/set_conf", methods=["POST"])
+def api_set_conf():
+    data = request.get_json() or {}
+    manager.set_confidence(float(data.get("confidence", 0.35)))
+    return jsonify({"status": "ok"})
+
+@app.route("/api/set_debug", methods=["POST"])
+def api_set_debug():
+    data = request.get_json() or {}
+    manager.set_debug(bool(data.get("show_debug", False)))
+    return jsonify({"status": "ok"})
+
+@app.route("/api/set_jacket_mode", methods=["POST"])
+def api_set_jacket_mode():
+    data = request.get_json() or {}
+    manager.set_jacket_mode(str(data.get("jacket_mode", "smart")))
+    return jsonify({"status": "ok", "jacket_mode": manager.jacket_mode})
+
+@app.route("/api/toggle_pause", methods=["POST"])
+def api_toggle_pause():
+    data = request.get_json(silent=True) or {}
+    paused_arg = data.get("paused") if "paused" in data else None
+    paused_state = manager.toggle_pause(paused_arg)
+    return jsonify({"status": "ok", "paused": paused_state})
+
+
+def open_browser(port=5000):
+    time.sleep(1.2)
+    webbrowser.open(f"http://127.0.0.1:{port}")
+
+
+if __name__ == "__main__":
+    lan_mode = "--lan" in sys.argv
+    bind_host = "0.0.0.0" if lan_mode else "127.0.0.1"
+    server_port = 5000
+    if "--port" in sys.argv:
+        idx = sys.argv.index("--port")
+        if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit():
+            server_port = int(sys.argv[idx + 1])
+    if "--no-browser" not in sys.argv:
+        threading.Thread(target=open_browser, args=(server_port,), daemon=True).start()
+    print("========================================================")
+    print("  Kora — Real-Time PPE Safety Dashboard Active")
+    print(f"  Local URL:   http://127.0.0.1:{server_port}")
+    if lan_mode:
+        print("  Network URL: Accessible across LAN (--lan enabled)")
+    else:
+        print("  Privacy:     Bound strictly to localhost (use --lan to share)")
+    print("========================================================")
+    app.run(host=bind_host, port=server_port, threaded=True, debug=False)

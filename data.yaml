@@ -1,0 +1,11 @@
+path: ./dataset
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: Person
+  1: Hardhat
+  2: Safety_Vest
+  3: NO_Hardhat
+  4: NO_Safety_Vest

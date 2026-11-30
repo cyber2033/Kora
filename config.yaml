@@ -1,0 +1,49 @@
+model: weights/best.pt
+imgsz: 640
+confidence: 0.35
+iou: 0.50
+tracker: bytetrack.yaml
+
+# Performance & Tracking Memory Optimization
+detect_interval: 2        # Run YOLO inference every N frames (~19 ms avg per frame on Ultra 5 125H)
+track_memory_frames: 15   # Bridge missed detections and remember worker position for up to N frames
+
+# Custom Camera Settings (Tuned for smooth 30 FPS low-latency webcam streaming over MSMF)
+camera_id: 0
+camera_width: 640
+camera_height: 480
+camera_fps: 30
+
+# Temporal smoothing & hysteresis state machine
+history_size: 5
+violation_votes: 3
+clear_votes: 4
+grace_frames: 2
+track_ttl_frames: 60
+
+# PPE association heuristics
+min_ppe_coverage: 0.45
+adaptive_regions: true
+jacket_mode: smart        # strict | smart (reflective/multi-color) | allow_dark (allows black/dark jackets)
+human_verify: true        # Double-verify candidate humans with COCO human gatekeeper (blocks animals/objects)
+
+# Evidence, logging & alerts (Disabled auto-save to keep disk clean)
+log_cooldown_seconds: 60
+save_violation_snapshots: false
+save_worker_crops: false
+enable_sqlite: false
+sqlite_path: outputs/events.db
+audio_alert: false
+
+# Training configuration (used by train.py)
+training:
+  backbone: yolo11n.pt
+  epochs: 50
+  batch: 16
+  optimizer: AdamW
+  lr0: 0.001
+  patience: 12
+  workers: 2
+  seed: 42
+
+danger_zones: []
