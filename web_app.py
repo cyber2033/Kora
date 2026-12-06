@@ -1,11 +1,14 @@
 """Custom-built standalone Web Dashboard for Real-Time PPE Safety Violation Detection."""
+import atexit
 import base64
 from datetime import datetime
 import io
 import ipaddress
+import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -15,14 +18,20 @@ import webbrowser
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
-from flask import Flask, Response, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, request, send_from_directory
 import yaml
 
 from src.pipeline import PPEPipeline
 
 ROOT = Path(__file__).resolve().parent
+IS_CLOUD = (
+    os.environ.get("VERCEL") == "1"
+    or os.environ.get("KORA_CLOUD_MODE") == "1"
+    or ("--cloud" in sys.argv)
+)
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = (4 * 1024 * 1024 + 512 * 1024) if IS_CLOUD else (250 * 1024 * 1024)
 
 _MAX_IMAGE_SIDE = 1280
 _MAX_URL_BYTES = 20 * 1024 * 1024
@@ -91,6 +100,48 @@ def _decode_image_bytes(image_bytes):
     return frame
 
 
+def _validate_remote_url(raw_url, lan_mode=False):
+    """Validate an HTTP(S) URL and block unsafe/internal IP targets."""
+    url = (raw_url or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    # Unwrap Google Images redirect URLs (e.g. /imgres?imgurl=https://...)
+    if parsed.netloc.lower().endswith("google.com") and parsed.path == "/imgres":
+        qs = urllib.parse.parse_qs(parsed.query)
+        if "imgurl" in qs and qs["imgurl"]:
+            url = qs["imgurl"][0]
+            parsed = urllib.parse.urlparse(url)
+
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("URL must start with http://, https://, or data:image/")
+
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Invalid URL hostname.")
+    try:
+        for res in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80)):
+            ip = ipaddress.ip_address(res[4][0])
+            if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+                raise ValueError("Blocked unsafe network address.")
+            if lan_mode and (ip.is_private or ip.is_loopback):
+                raise ValueError("Private network URLs are disabled in --lan mode.")
+    except socket.gaierror as e:
+        raise ValueError(f"Could not resolve hostname '{host}': {e}") from e
+    return url, parsed
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTP redirect destination against SSRF rules before following."""
+
+    def __init__(self, lan_mode=False):
+        super().__init__()
+        self._lan_mode = lan_mode
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        validated_url, _ = _validate_remote_url(resolved_url, lan_mode=self._lan_mode)
+        return super().redirect_request(req, fp, code, msg, headers, validated_url)
+
+
 def _fetch_url_image(raw_url):
     """Fetch an internet image URL or decode a data:image base64 URI."""
     url = (raw_url or "").strip()
@@ -108,30 +159,8 @@ def _fetch_url_image(raw_url):
             data = urllib.parse.unquote_to_bytes(payload)
         return data, f"pasted_image.{ext}"
 
-    parsed = urllib.parse.urlparse(url)
-    # Unwrap Google Images redirect URLs (e.g. /imgres?imgurl=https://...)
-    if parsed.netloc.lower().endswith("google.com") and parsed.path == "/imgres":
-        qs = urllib.parse.parse_qs(parsed.query)
-        if "imgurl" in qs and qs["imgurl"]:
-            url = qs["imgurl"][0]
-            parsed = urllib.parse.urlparse(url)
-
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("URL must start with http://, https://, or data:image/")
-
-    host = parsed.hostname
-    if not host:
-        raise ValueError("Invalid URL hostname.")
-    lan_mode = "--lan" in sys.argv
-    try:
-        for res in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80)):
-            ip = ipaddress.ip_address(res[4][0])
-            if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-                raise ValueError("Blocked unsafe network address.")
-            if lan_mode and (ip.is_private or ip.is_loopback):
-                raise ValueError("Private network URLs are disabled in --lan mode.")
-    except socket.gaierror as e:
-        raise ValueError(f"Could not resolve hostname '{host}': {e}") from e
+    block_private = ("--lan" in sys.argv) or IS_CLOUD
+    url, parsed = _validate_remote_url(url, lan_mode=block_private)
 
     req = urllib.request.Request(
         url,
@@ -140,10 +169,13 @@ def _fetch_url_image(raw_url):
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         },
     )
+    opener = urllib.request.build_opener(_SafeRedirectHandler(lan_mode=block_private))
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with opener.open(req, timeout=12) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             data = resp.read(_MAX_URL_BYTES + 1)
+    except ValueError:
+        raise
     except urllib.error.HTTPError as e:
         raise ValueError(f"Website returned HTTP {e.code}. Try copying the image or dragging it directly.") from e
     except Exception as e:
@@ -169,11 +201,13 @@ class StreamManager:
         self.cap = None
         self.mode = "video"  # "video" or "image"
         self.is_webcam = True
-        self.source = "0"
         self._source_dirty = False
-        self.confidence = 0.35
+        self._source_gen = 0
+        self._loop_reset_pending = False
+        self._upload_seq = 0
+        self._active_upload_path = None
+        self._stale_upload_paths = []
         self.show_debug = False
-        self.jacket_mode = "smart"
         self.running = True
         self.paused = False
         self.current_image_bytes = None
@@ -183,31 +217,67 @@ class StreamManager:
         self._output_bytes = None
         self._output_seq = 0
         self._video_fps = 30.0
-        self.latest_stats = {
-            "workers": 0,
-            "violations": 0,
-            "fps": 0.0,
-            "latency_ms": 0.0,
-            "source": "Live Camera (0)",
-            "is_webcam": True,
-            "mode": "video",
-            "jacket_mode": "smart",
-            "paused": False,
-        }
         self.recent_events = []
         self._incidents = []
         self._incident_seq = 0
         self._snoozed_tracks = {}
 
+        # Remove leftover temporary uploaded videos from prior local sessions
+        if not IS_CLOUD:
+            for leftover in ROOT.glob("uploaded_input*.mp4"):
+                leftover.unlink(missing_ok=True)
+
         # Load base configuration
         with open(ROOT / "config.yaml", "r", encoding="utf-8") as f:
-            self.cfg = yaml.safe_load(f)
+            self.cfg = yaml.safe_load(f) or {}
 
+        cam_id = int(self.cfg.get("camera_id", 0))
+        self.is_webcam = not IS_CLOUD
+        self.source = "sample.mp4" if IS_CLOUD else str(cam_id)
+        self.confidence = float(self.cfg.get("confidence", 0.35))
         self.jacket_mode = self.cfg.get("jacket_mode", "smart")
+        self.latest_stats = {
+            "workers": 0,
+            "violations": 0,
+            "fps": 0.0,
+            "latency_ms": 0.0,
+            "source": "sample.mp4" if IS_CLOUD else f"Live Camera ({cam_id})",
+            "is_webcam": not IS_CLOUD,
+            "mode": "video",
+            "jacket_mode": self.jacket_mode,
+            "confidence": round(self.confidence, 2),
+            "show_debug": self.show_debug,
+            "paused": False,
+        }
+
         self._init_pipeline()
 
-        threading.Thread(target=self._capture_loop, daemon=True).start()
-        threading.Thread(target=self._process_loop, daemon=True).start()
+        if not IS_CLOUD:
+            threading.Thread(target=self._capture_loop, daemon=True).start()
+            threading.Thread(target=self._process_loop, daemon=True).start()
+        atexit.register(self.shutdown)
+
+    def shutdown(self):
+        """Release camera, logger, and temporary upload resources cleanly on exit."""
+        self.running = False
+        with self._frame_cond:
+            self._frame_cond.notify_all()
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+        if self.pipeline is not None:
+            try:
+                self.pipeline.close()
+            except Exception:
+                pass
+        for path in list(self._stale_upload_paths) + ([self._active_upload_path] if self._active_upload_path else []):
+            try:
+                Path(path).unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def _init_pipeline(self):
         cfg_model = self.cfg.get("model", "weights/best.pt")
@@ -217,21 +287,103 @@ class StreamManager:
             model_file = "weights/best.pt"
         else:
             model_file = "weights/best.onnx"
+
+        runtime_cfg = dict(self.cfg)
+        log_path = None
+        screenshot_dir = None
+        if IS_CLOUD:
+            tmp_dir = Path(tempfile.gettempdir())
+            log_path = str(tmp_dir / "kora_violations.csv")
+            screenshot_dir = str(tmp_dir / "kora_screenshots")
+            runtime_cfg["save_violation_snapshots"] = False
+            runtime_cfg["save_worker_crops"] = False
+            runtime_cfg["enable_sqlite"] = False
+
         self.pipeline = PPEPipeline.from_config(
-            self.cfg,
+            runtime_cfg,
             model_path=str(ROOT / model_file),
-            source_name=str(self.source),
+            source_name=self.latest_stats["source"],
+            log_path=log_path,
+            screenshot_dir=screenshot_dir,
             show_debug=self.show_debug,
         )
         self.pipeline.conf = self.confidence
         self.pipeline.jacket_mode = self.jacket_mode
         self.pipeline.audio_alert = False
 
+    def infer_stateless_frame(
+        self,
+        frame_bgr,
+        confidence=None,
+        show_debug=None,
+        jacket_mode=None,
+        jpeg_quality=80,
+    ):
+        """Run isolated stateless inference for one cloud request without mutating shared session state."""
+        req_conf = self.confidence if confidence is None else max(0.05, min(0.95, float(confidence)))
+        req_debug = self.show_debug if show_debug is None else bool(show_debug)
+        req_jacket = (
+            jacket_mode
+            if jacket_mode in {"strict", "smart", "allow_dark"}
+            else self.jacket_mode
+        )
+
+        with self._infer_lock:
+            prev_conf = self.pipeline.conf
+            prev_debug = self.pipeline.show_debug
+            prev_jacket = self.pipeline.jacket_mode
+            try:
+                self.pipeline.conf = req_conf
+                self.pipeline.show_debug = req_debug
+                self.pipeline.jacket_mode = req_jacket
+                annotated, records = self.pipeline.process_frame(
+                    frame_bgr, is_static=True, log_events=False
+                )
+                latency = float(self.pipeline.last_latency_ms)
+            finally:
+                self.pipeline.conf = prev_conf
+                self.pipeline.show_debug = prev_debug
+                self.pipeline.jacket_mode = prev_jacket
+
+        ok, buffer = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)])
+        if not ok:
+            raise RuntimeError("Failed to encode annotated JPEG frame.")
+        b64_img = base64.b64encode(buffer.tobytes()).decode("ascii")
+        client_records = []
+        for idx, r in enumerate(records, start=1):
+            is_viol = bool(r.get("violation"))
+            client_records.append({
+                "track_id": r.get("track_id") if r.get("track_id") is not None else idx,
+                "box": [int(v) for v in r["box"]],
+                "violation": is_viol,
+                "tag": _build_violation_tag(r) if is_viol else "",
+            })
+
+        return {
+            "status": "ok",
+            "image_data_url": f"data:image/jpeg;base64,{b64_img}",
+            "workers": len(records),
+            "violations": sum(1 for r in records if r.get("violation")),
+            "latency_ms": round(latency, 1),
+            "records": client_records,
+        }
+
+    def _cleanup_stale_uploads(self):
+        with self.lock:
+            stale = list(self._stale_upload_paths)
+            self._stale_upload_paths.clear()
+        for path in stale:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _open_source_on_capture_thread(self):
         """Open or switch cv2.VideoCapture strictly from the capture thread."""
         if self.cap is not None:
             self.cap.release()
             self.cap = None
+        self._cleanup_stale_uploads()
 
         with self.lock:
             is_cam = self.is_webcam
@@ -249,35 +401,47 @@ class StreamManager:
             cam_fps = int(self.cfg.get("camera_fps", 30))
 
             # Prefer Windows Media Foundation (MSMF) first for true ~30 FPS webcam capture,
-            # falling back to DirectShow / default backend only if MSMF cannot open.
+            # falling back to DirectShow / default backend if a driver opens without yielding frames.
             cap = None
             for backend in (cv2.CAP_MSMF, cv2.CAP_DSHOW, None):
                 candidate = cv2.VideoCapture(cam_id) if backend is None else cv2.VideoCapture(cam_id, backend)
-                if candidate.isOpened():
+                if not candidate.isOpened():
+                    candidate.release()
+                    continue
+                candidate.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                candidate.set(cv2.CAP_PROP_FRAME_WIDTH, cam_w)
+                candidate.set(cv2.CAP_PROP_FRAME_HEIGHT, cam_h)
+                candidate.set(cv2.CAP_PROP_FPS, cam_fps)
+                candidate.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                got_frame = False
+                for _ in range(3):
+                    ok_read, test_frame = candidate.read()
+                    if ok_read and test_frame is not None and test_frame.size > 0:
+                        got_frame = True
+                        break
+                if got_frame:
                     cap = candidate
                     break
                 candidate.release()
 
-            if cap is not None and cap.isOpened():
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, cam_w)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cam_h)
-                cap.set(cv2.CAP_PROP_FPS, cam_fps)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                for _ in range(2):
-                    cap.read()
+            if cap is not None:
                 self.cap = cap
                 self._video_fps = float(cam_fps)
                 return
-            if cap is not None:
-                cap.release()
+
             # Fallback to demo video if camera cannot be accessed
-            with self.lock:
-                self.is_webcam = False
-                self.source = "sample.mp4"
-                self.latest_stats["source"] = "sample.mp4"
-                self.latest_stats["is_webcam"] = False
-                self.latest_stats["mode"] = "video"
+            with self._infer_lock:
+                with self.lock:
+                    self.is_webcam = False
+                    self.source = "sample.mp4"
+                    self.latest_stats["source"] = "sample.mp4"
+                    self.latest_stats["is_webcam"] = False
+                    self.latest_stats["mode"] = "video"
+                    self._source_gen += 1
+                    self._reset_incidents()
+                    if self.pipeline:
+                        self.pipeline.reset_tracking()
+                        self.pipeline.logger.source_name = "sample.mp4"
             src = "sample.mp4"
 
         vid_path = ROOT / src
@@ -423,20 +587,29 @@ class StreamManager:
         self._sync_recent_events()
 
     def switch_source(self, is_webcam=False, video_name="sample.mp4"):
-        with self.lock:
-            self.mode = "video"
-            self.paused = False
-            self._uploaded_image_frame = None
-            self.is_webcam = is_webcam
-            self.source = "0" if is_webcam else video_name
-            self.latest_stats["source"] = "Live Camera (0)" if is_webcam else video_name
-            self.latest_stats["is_webcam"] = is_webcam
-            self.latest_stats["mode"] = "video"
-            self.latest_stats["paused"] = False
-            self._reset_incidents()
-            if self.pipeline:
-                self.pipeline.reset_tracking()
-            self._source_dirty = True
+        with self._infer_lock:
+            with self.lock:
+                cam_id = int(self.cfg.get("camera_id", 0))
+                source_label = f"Live Camera ({cam_id})" if is_webcam else video_name
+                self._source_gen += 1
+                self._loop_reset_pending = False
+                if self._active_upload_path is not None:
+                    self._stale_upload_paths.append(self._active_upload_path)
+                    self._active_upload_path = None
+                self.mode = "video"
+                self.paused = False
+                self._uploaded_image_frame = None
+                self.is_webcam = is_webcam
+                self.source = str(cam_id) if is_webcam else video_name
+                self.latest_stats["source"] = source_label
+                self.latest_stats["is_webcam"] = is_webcam
+                self.latest_stats["mode"] = "video"
+                self.latest_stats["paused"] = False
+                self._reset_incidents()
+                if self.pipeline:
+                    self.pipeline.reset_tracking()
+                    self.pipeline.logger.source_name = source_label
+                self._source_dirty = True
 
     def toggle_pause(self, paused=None):
         with self.lock:
@@ -451,9 +624,10 @@ class StreamManager:
                 return
             frame_copy = self._uploaded_image_frame.copy()
             pipeline = self.pipeline
+            img_gen = self._source_gen
 
         with self._infer_lock:
-            annotated, records = pipeline.process_frame(frame_copy, is_static=True)
+            annotated, records = pipeline.process_frame(frame_copy, is_static=True, log_events=False)
 
         worker_count = len(records)
         active_violations = sum(1 for r in records if r.get("violation"))
@@ -461,7 +635,7 @@ class StreamManager:
         ok, buffer = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
         with self.lock:
-            if self.mode != "image":
+            if self.mode != "image" or img_gen != self._source_gen:
                 return
             self.latest_stats["workers"] = worker_count
             self.latest_stats["violations"] = active_violations
@@ -505,6 +679,11 @@ class StreamManager:
             return False, "Failed to decode image (unsupported format or corrupted file)"
 
         with self.lock:
+            self._source_gen += 1
+            self._loop_reset_pending = False
+            if self._active_upload_path is not None:
+                self._stale_upload_paths.append(self._active_upload_path)
+                self._active_upload_path = None
             self.mode = "image"
             self.paused = False
             self._uploaded_image_frame = frame
@@ -518,8 +697,11 @@ class StreamManager:
         return True, "Image processed successfully"
 
     def process_uploaded_video(self, video_bytes, filename="uploaded_video.mp4"):
-        """Validate, save single temporary uploaded video, and switch source stream."""
-        target_path = ROOT / "uploaded_input.mp4"
+        """Validate, save temporary uploaded video, and switch source stream."""
+        with self.lock:
+            self._upload_seq += 1
+            upload_name = f"uploaded_input_{self._upload_seq}.mp4"
+        target_path = ROOT / upload_name
         with open(target_path, "wb") as f:
             f.write(video_bytes)
 
@@ -533,35 +715,46 @@ class StreamManager:
             target_path.unlink(missing_ok=True)
             return False, "Unsupported or corrupted video file (could not decode frames)"
 
-        with self.lock:
-            self.mode = "video"
-            self.paused = False
-            self._uploaded_image_frame = None
-            self.is_webcam = False
-            self.source = "uploaded_input.mp4"
-            self.latest_stats["source"] = filename
-            self.latest_stats["is_webcam"] = False
-            self.latest_stats["mode"] = "video"
-            self.latest_stats["paused"] = False
-            self._reset_incidents()
-            if self.pipeline:
-                self.pipeline.reset_tracking()
-            self._source_dirty = True
+        with self._infer_lock:
+            with self.lock:
+                self._source_gen += 1
+                self._loop_reset_pending = False
+                if self._active_upload_path is not None:
+                    self._stale_upload_paths.append(self._active_upload_path)
+                self._active_upload_path = target_path
+                self.mode = "video"
+                self.paused = False
+                self._uploaded_image_frame = None
+                self.is_webcam = False
+                self.source = upload_name
+                self.latest_stats["source"] = filename
+                self.latest_stats["is_webcam"] = False
+                self.latest_stats["mode"] = "video"
+                self.latest_stats["paused"] = False
+                self._reset_incidents()
+                if self.pipeline:
+                    self.pipeline.reset_tracking()
+                    self.pipeline.logger.source_name = filename
+                self._source_dirty = True
 
         return True, "Video loaded successfully"
 
     def set_confidence(self, conf):
+        val = max(0.05, min(0.95, float(conf)))
         with self.lock:
-            self.confidence = float(conf)
+            self.confidence = val
+            self.latest_stats["confidence"] = round(val, 2)
             if self.pipeline:
-                self.pipeline.conf = self.confidence
+                self.pipeline.conf = val
         self._reprocess_static_image()
 
     def set_debug(self, show_debug):
+        flag = bool(show_debug)
         with self.lock:
-            self.show_debug = bool(show_debug)
+            self.show_debug = flag
+            self.latest_stats["show_debug"] = flag
             if self.pipeline:
-                self.pipeline.show_debug = self.show_debug
+                self.pipeline.show_debug = flag
         self._reprocess_static_image()
 
     def set_jacket_mode(self, mode):
@@ -572,10 +765,12 @@ class StreamManager:
             if self.pipeline:
                 self.pipeline.jacket_mode = valid_mode
         self._reprocess_static_image()
+        return valid_mode
 
     def _capture_loop(self):
         """Continuously reads frames on a single thread, draining webcam buffer for zero lag."""
         self._open_source_on_capture_thread()
+        read_failures = 0
         while self.running:
             with self.lock:
                 dirty = self._source_dirty
@@ -585,6 +780,7 @@ class StreamManager:
 
             if dirty or (mode == "video" and (self.cap is None or not self.cap.isOpened())):
                 self._open_source_on_capture_thread()
+                read_failures = 0
                 with self.lock:
                     mode = self.mode
                     is_cam = self.is_webcam
@@ -600,12 +796,21 @@ class StreamManager:
             t_start = time.perf_counter()
             ret, frame = self.cap.read()
             if not ret:
+                read_failures += 1
                 if not is_cam:
-                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    time.sleep(0.01)
+                    if read_failures >= 30:
+                        self.cap.release()
+                        self.cap = None
+                        time.sleep(0.05)
+                    else:
+                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        with self.lock:
+                            self._loop_reset_pending = True
+                        time.sleep(0.01)
                 else:
                     time.sleep(0.02)
                 continue
+            read_failures = 0
 
             with self.lock:
                 if self.mode == "video" and not self._source_dirty:
@@ -622,23 +827,28 @@ class StreamManager:
     def _process_loop(self):
         """Runs pipeline inference on the freshest captured frame without blocking API routes."""
         last_seq = -1
-        frame_idx = 0
         while self.running:
             frame = None
+            frame_gen = -1
+            loop_reset = False
             with self.lock:
                 if self.paused:
                     frame = None
                 elif self.mode == "video" and self._raw_frame is not None and self._raw_seq != last_seq:
                     frame = self._raw_frame.copy()
                     last_seq = self._raw_seq
+                    frame_gen = self._source_gen
+                    loop_reset = self._loop_reset_pending
+                    self._loop_reset_pending = False
                     pipeline = self.pipeline
 
             if frame is None:
                 time.sleep(0.003)
                 continue
 
-            frame_idx += 1
             with self._infer_lock:
+                if loop_reset:
+                    pipeline.reset_tracking()
                 annotated, records = pipeline.process_frame(frame)
 
             worker_count = len(records)
@@ -647,13 +857,19 @@ class StreamManager:
             fps = pipeline.avg_fps if pipeline.avg_fps > 0 else ((1000.0 / latency) if latency > 0 else 0.0)
 
             with self.lock:
+                if frame_gen != self._source_gen or self.mode != "video":
+                    continue
+                if loop_reset:
+                    now_str = datetime.now().strftime("%H:%M:%S")
+                    for inc in self._incidents:
+                        if inc["status"] == "active":
+                            inc["status"] = "resolved"
+                            inc["time"] = now_str
                 self.latest_stats["workers"] = worker_count
                 self.latest_stats["violations"] = active_violations
                 self.latest_stats["latency_ms"] = round(latency, 1)
                 self.latest_stats["fps"] = round(fps, 1)
-
-                if self.mode != "image":
-                    self._update_live_incidents(records)
+                self._update_live_incidents(records)
 
             ok, buffer = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 75])
             if ok:
@@ -669,16 +885,12 @@ class StreamManager:
             with self._frame_cond:
                 while self.running and self._output_seq == last_sent_seq:
                     self._frame_cond.wait(timeout=0.5)
-                    if self.mode == "image" and self.current_image_bytes is not None:
-                        break
                 frame_bytes = self.current_image_bytes if self.mode == "image" else self._output_bytes
                 last_sent_seq = self._output_seq
 
             if frame_bytes is not None:
                 yield (b"--frame\r\n"
                        b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n")
-            if self.mode == "image":
-                time.sleep(0.15)
 
 
 manager = StreamManager()
@@ -1862,7 +2074,8 @@ HTML_PAGE = r"""
                 </div>
 
                 <div class="video-viewport" id="drop-area" ondragover="handleDragOver(event, 'drop-area')" ondragleave="handleDragLeave(event, 'drop-area')" ondrop="handleDrop(event, 'drop-area')">
-                    <img id="video-stream-img" src="/video_feed" class="video-stream-img" alt="Real-time AI PPE Detection Stream" draggable="false" onerror="handleStreamError(this)">
+                    <video id="cloud-video" muted playsinline loop style="display:none"></video>
+                    <img id="video-stream-img" class="video-stream-img" alt="Real-time AI PPE Detection Stream" draggable="false" onerror="handleStreamError(this)">
                     <div id="upload-status" class="upload-overlay-badge" style="display:none;">Analyzing Media...</div>
                 </div>
             </div>
@@ -1920,7 +2133,7 @@ HTML_PAGE = r"""
                                 <span>Confidence Threshold</span>
                                 <span class="slider-value-pill" id="conf-val">35%</span>
                             </div>
-                            <input type="range" id="conf-slider" min="15" max="85" value="35" oninput="updateConfidence(this.value)">
+                            <input type="range" id="conf-slider" min="15" max="85" value="35" oninput="previewConfidence(this.value)" onchange="updateConfidence(this.value)">
                         </div>
 
                         <div class="toggle-row">
@@ -2049,6 +2262,8 @@ HTML_PAGE = r"""
 
     <!-- Client-side Logic -->
     <script>
+        const IS_CLOUD = __IS_CLOUD__;
+
         function escapeHtml(text) {
             return String(text || '').replace(/[&<>"']/g, c => ({
                 '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -2056,13 +2271,14 @@ HTML_PAGE = r"""
         }
 
         function handleStreamError(img) {
-            if (!img) return;
+            if (!img || IS_CLOUD) return;
             setTimeout(() => {
                 img.src = '/video_feed?t=' + Date.now();
             }, 1500);
         }
 
         function refreshVideoFeed() {
+            if (IS_CLOUD) return;
             const img = document.getElementById('video-stream-img');
             if (img) {
                 img.src = '/video_feed?t=' + Date.now();
@@ -2084,13 +2300,22 @@ HTML_PAGE = r"""
             const v = (violationText || '').toLowerCase();
             const hasHelmet = v.includes('helmet') || v.includes('hardhat');
             const hasVest = v.includes('vest');
+            const hasRestricted = v.includes('restricted');
 
+            const actions = [];
             if (hasHelmet && hasVest) {
-                return 'Stop work: wear hard hat and safety vest';
+                actions.push('wear hard hat and safety vest');
             } else if (hasHelmet) {
-                return 'Wear a hard hat before entering the work area';
+                actions.push('wear a hard hat');
             } else if (hasVest) {
-                return 'Put on a high-visibility safety vest';
+                actions.push('put on a high-visibility safety vest');
+            }
+            if (hasRestricted) {
+                actions.push('exit the restricted danger zone immediately');
+            }
+            if (actions.length > 0) {
+                const text = actions.join(' and ');
+                return text.charAt(0).toUpperCase() + text.slice(1);
             }
             return 'Ensure compliance with mandatory PPE regulations';
         }
@@ -2103,6 +2328,11 @@ HTML_PAGE = r"""
             }
             if (v.includes('vest')) {
                 pills.push('<span class="pill-missing">No Vest</span>');
+            }
+            if (v.includes('restricted')) {
+                const match = String(violationText || '').match(/Restricted\s*\([^)]+\)/i);
+                const label = match ? match[0] : 'Restricted Zone';
+                pills.push(`<span class="pill-missing">${escapeHtml(label)}</span>`);
             }
             if (pills.length === 0) {
                 pills.push(`<span class="pill-missing">${escapeHtml(violationText)}</span>`);
@@ -2119,11 +2349,14 @@ HTML_PAGE = r"""
             if (arrow) arrow.innerText = isHidden ? '▴' : '▾';
         }
 
-        function updateLiveBadge(isRunning) {
+        function updateLiveBadge(isRunning, mode) {
             const badge = document.getElementById('live-indicator-badge');
             const text = document.getElementById('live-indicator-text');
             if (!badge || !text) return;
-            if (isRunning) {
+            if (mode === 'image') {
+                badge.classList.add('paused');
+                text.innerText = 'IMAGE';
+            } else if (isRunning) {
                 badge.classList.remove('paused');
                 text.innerText = 'LIVE';
             } else {
@@ -2136,7 +2369,7 @@ HTML_PAGE = r"""
             try {
                 const res = await fetch('/api/stats');
                 if (!res.ok) {
-                    updateLiveBadge(false);
+                    updateLiveBadge(false, 'video');
                     return;
                 }
                 const data = await res.json();
@@ -2186,10 +2419,23 @@ HTML_PAGE = r"""
                     }
                 }
 
-                // Sync Jacket Mode select if updated externally
+                // Sync Jacket Mode, Confidence, and Debug controls if updated externally or on reload
                 const jSelect = document.getElementById('jacket-mode-select');
                 if (jSelect && data.jacket_mode && jSelect.value !== data.jacket_mode) {
                     jSelect.value = data.jacket_mode;
+                }
+                const confSlider = document.getElementById('conf-slider');
+                const confVal = document.getElementById('conf-val');
+                if (confSlider && confVal && typeof data.confidence === 'number' && document.activeElement !== confSlider) {
+                    const pct = Math.round(data.confidence * 100);
+                    if (Number(confSlider.value) !== pct) {
+                        confSlider.value = pct;
+                        confVal.innerText = pct + '%';
+                    }
+                }
+                const dbgToggle = document.getElementById('debug-toggle');
+                if (dbgToggle && typeof data.show_debug === 'boolean' && dbgToggle.checked !== data.show_debug) {
+                    dbgToggle.checked = data.show_debug;
                 }
 
                 // Sync Pause button & LIVE badge
@@ -2198,90 +2444,325 @@ HTML_PAGE = r"""
                 if (pauseBtn) {
                     pauseBtn.classList.toggle('is-paused', isPaused);
                     pauseBtn.innerText = isPaused ? '▶ Resume' : '⏸ Pause';
+                    pauseBtn.disabled = data.mode === 'image';
                 }
-                updateLiveBadge(!isPaused && data.mode !== 'image');
+                updateLiveBadge(!isPaused, data.mode);
             } catch (err) {
-                updateLiveBadge(false);
+                updateLiveBadge(false, 'video');
             }
         }
 
         let uiEvents = [];
+        let cloudMode = 'video';
+        let cloudPaused = false;
+        let cloudLoopGen = 0;
+        let cloudActiveLoopGen = 0;
+        let cloudMediaStream = null;
+        let cloudObjectUrl = null;
+        let cloudStaticBlob = null;
+        let cloudStaticName = '';
+        let cloudStaticUrl = '';
+        let cloudIncidents = [];
+        let cloudIncidentSeq = 0;
+        let cloudSnoozed = {};
+        let cloudCanvas = null;
 
-        function formatDuration(sec) {
-            const s = Math.max(0, Number(sec || 0));
-            if (s < 60) return s + 's';
-            const m = Math.floor(s / 60);
-            const r = s % 60;
-            return m + 'm ' + r + 's';
+        function boxIou(a, b) {
+            const ix1 = Math.max(a[0], b[0]);
+            const iy1 = Math.max(a[1], b[1]);
+            const ix2 = Math.min(a[2], b[2]);
+            const iy2 = Math.min(a[3], b[3]);
+            const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+            if (inter <= 0) return 0;
+            const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+            const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+            return inter / Math.max(1, areaA + areaB - inter);
         }
 
-        async function fetchEvents() {
-            try {
-                const res = await fetch('/api/events');
-                const events = await res.json();
-                if (!Array.isArray(events)) return;
-                uiEvents = events.slice(0, 10);
-                renderEvents();
-            } catch (err) {}
+        function cloudGetOptions() {
+            const slider = document.getElementById('conf-slider');
+            const dbg = document.getElementById('debug-toggle');
+            const jSel = document.getElementById('jacket-mode-select');
+            return {
+                confidence: slider ? Number(slider.value) / 100.0 : 0.35,
+                show_debug: dbg ? Boolean(dbg.checked) : false,
+                jacket_mode: jSel ? jSel.value : 'smart',
+            };
         }
 
-        function renderEvents() {
-            const container = document.getElementById('event-feed');
-            if (!container) return;
-
-            if (uiEvents.length === 0) {
-                const workersEl = document.getElementById('kpi-workers');
-                const workersCount = workersEl ? parseInt(workersEl.innerText || '0', 10) : 0;
-
-                if (workersCount === 0) {
-                    container.innerHTML = `
-                        <div class="compliant-state-card" id="compliant-banner" style="background: rgba(140, 140, 145, 0.06); border-color: var(--border-card);">
-                            <div class="compliant-state-icon" style="color: var(--text-muted);">👥</div>
-                            <div class="compliant-state-title" style="color: var(--text-secondary);">No Workers Detected</div>
-                            <div class="compliant-state-desc">Frame or image contains no active personnel to inspect.</div>
-                        </div>
-                    `;
-                } else {
-                    container.innerHTML = `
-                        <div class="compliant-state-card" id="compliant-banner">
-                            <div class="compliant-state-icon">✓</div>
-                            <div class="compliant-state-title">PPE Compliant</div>
-                            <div class="compliant-state-desc">All detected workers are properly equipped with required safety gear.</div>
-                        </div>
-                    `;
+        function cloudSyncIncidents(records, isStatic) {
+            const nowMs = Date.now();
+            const nowStr = new Date().toTimeString().slice(0, 8);
+            if (isStatic) {
+                cloudIncidents = [];
+                cloudIncidentSeq = 0;
+                for (let idx = 0; idx < (records || []).length; idx++) {
+                    const r = records[idx];
+                    if (!r.violation) continue;
+                    cloudIncidentSeq += 1;
+                    const wid = r.track_id != null ? r.track_id : (idx + 1);
+                    cloudIncidents.push({
+                        id: cloudIncidentSeq,
+                        track_id: wid,
+                        worker: 'Worker ' + wid,
+                        violation: r.tag || 'PPE Violation',
+                        status: 'active',
+                        first_seen: nowStr,
+                        time: nowStr,
+                        duration_s: 0,
+                        box: r.box,
+                        started_ms: nowMs,
+                        last_seen_ms: nowMs,
+                    });
                 }
-                return;
+            } else {
+                const matched = new Set();
+                for (let idx = 0; idx < (records || []).length; idx++) {
+                    const r = records[idx];
+                    const tid = r.track_id;
+                    const box = r.box;
+                    if (r.violation) {
+                        if (tid != null && (cloudSnoozed[tid] || 0) > nowMs) continue;
+                        let inc = cloudIncidents.find(i => !matched.has(i.id) && (
+                            (tid != null && i.track_id === tid && (i.status === 'active' || (nowMs - i.last_seen_ms) <= 2500)) ||
+                            (i.box && boxIou(box, i.box) >= 0.25)
+                        ));
+                        if (inc) {
+                            matched.add(inc.id);
+                            if (tid != null) inc.track_id = tid;
+                            inc.violation = r.tag || 'PPE Violation';
+                            inc.time = nowStr;
+                            inc.last_seen_ms = nowMs;
+                            inc.box = box;
+                            inc.status = 'active';
+                            inc.duration_s = Math.max(0, Math.floor((nowMs - inc.started_ms) / 1000));
+                        } else {
+                            cloudIncidentSeq += 1;
+                            const wid = tid != null ? tid : (idx + 1);
+                            const nextInc = {
+                                id: cloudIncidentSeq,
+                                track_id: tid,
+                                worker: 'Worker ' + wid,
+                                violation: r.tag || 'PPE Violation',
+                                status: 'active',
+                                first_seen: nowStr,
+                                time: nowStr,
+                                duration_s: 0,
+                                box: box,
+                                started_ms: nowMs,
+                                last_seen_ms: nowMs,
+                            };
+                            cloudIncidents.push(nextInc);
+                            matched.add(nextInc.id);
+                        }
+                    } else {
+                        if (tid != null) delete cloudSnoozed[tid];
+                        for (const inc of cloudIncidents) {
+                            if (inc.status === 'active' && !matched.has(inc.id)) {
+                                if ((tid != null && inc.track_id === tid) || (inc.box && boxIou(box, inc.box) >= 0.28)) {
+                                    inc.status = 'resolved';
+                                    inc.time = nowStr;
+                                    inc.duration_s = Math.max(0, Math.floor((nowMs - inc.started_ms) / 1000));
+                                    matched.add(inc.id);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (const inc of cloudIncidents) {
+                    if (inc.status === 'active' && !matched.has(inc.id) && (nowMs - inc.last_seen_ms) > 3500) {
+                        inc.status = 'resolved';
+                        inc.time = nowStr;
+                        inc.duration_s = Math.max(0, Math.floor((inc.last_seen_ms - inc.started_ms) / 1000));
+                    }
+                }
             }
+            const active = cloudIncidents.filter(i => i.status === 'active').sort((a, b) => b.last_seen_ms - a.last_seen_ms);
+            const resolved = cloudIncidents.filter(i => i.status !== 'active').sort((a, b) => b.last_seen_ms - a.last_seen_ms);
+            cloudIncidents = active.concat(resolved).slice(0, 10);
+            uiEvents = cloudIncidents;
+            renderEvents();
+        }
 
-            container.innerHTML = uiEvents.map(e => {
-                const isResolved = e.status === 'resolved';
-                const dur = formatDuration(e.duration_s);
-                const statusBadge = isResolved
-                    ? `<span class="log-status-pill resolved">RESOLVED · ${dur}</span>`
-                    : `<span class="log-status-pill active">ACTIVE · ${dur}</span>`;
-                const timeRange = (e.first_seen && e.first_seen !== e.time)
-                    ? `${e.first_seen} → ${e.time}`
-                    : (e.time || '');
-                const suggestion = isResolved
-                    ? 'Violation cleared (PPE worn or left view)'
-                    : getSuggestion(e.violation);
-                const pills = getMissingPills(e.violation);
-                return `
-                    <div class="log-item${isResolved ? ' resolved' : ''}">
-                        <div class="log-item-top">
-                            <span class="log-worker-tag">${escapeHtml(e.worker)}</span>
-                            ${statusBadge}
-                            <span class="log-item-time">${escapeHtml(timeRange)}</span>
-                        </div>
-                        <div class="log-missing-pills">${pills}</div>
-                        <div class="log-suggestion">${escapeHtml(suggestion)}</div>
-                    </div>
-                `;
-            }).join('');
+        function cloudApplyInferenceResult(data, sourceName, fpsVal, isStatic) {
+            const img = document.getElementById('video-stream-img');
+            if (img && data.image_data_url) {
+                img.src = data.image_data_url;
+            }
+            document.getElementById('kpi-workers').innerText = data.workers || 0;
+            const violCount = Number(data.violations || 0);
+            document.getElementById('kpi-violations').innerText = violCount;
+            document.getElementById('kpi-viol-card').classList.toggle('danger', violCount > 0);
+            const statusEl = document.getElementById('current-viol-status');
+            if (statusEl) {
+                statusEl.innerText = violCount === 1 ? '1 Active Violation' : violCount + ' Active Violations';
+                statusEl.classList.toggle('danger', violCount > 0);
+            }
+            document.getElementById('kpi-fps').innerText = Number(fpsVal || 0).toFixed(1);
+            document.getElementById('kpi-latency').innerText = Number(data.latency_ms || 0).toFixed(1) + 'ms';
+            if (sourceName) {
+                document.getElementById('source-indicator').innerText = 'Source: ' + sourceName;
+            }
+            cloudSyncIncidents(data.records || [], isStatic);
+        }
+
+        function cloudStopMedia() {
+            cloudLoopGen += 1;
+            cloudActiveLoopGen = 0;
+            const v = document.getElementById('cloud-video');
+            if (v) {
+                v.pause();
+                v.srcObject = null;
+                v.removeAttribute('src');
+                v.load();
+            }
+            if (cloudMediaStream) {
+                cloudMediaStream.getTracks().forEach(t => t.stop());
+                cloudMediaStream = null;
+            }
+            if (cloudObjectUrl) {
+                URL.revokeObjectURL(cloudObjectUrl);
+                cloudObjectUrl = null;
+            }
+        }
+
+        function cloudSetActiveButtons(activeType, uploadLabel) {
+            const btnCam = document.getElementById('btn-cam');
+            const btnDemo = document.getElementById('btn-demo');
+            const btnUpload = document.getElementById('btn-upload');
+            if (btnCam) btnCam.classList.toggle('active', activeType === 'webcam');
+            if (btnDemo) btnDemo.classList.toggle('active', activeType === 'video');
+            if (btnUpload) {
+                btnUpload.classList.toggle('active', activeType === 'upload');
+                btnUpload.innerText = activeType === 'upload' && uploadLabel
+                    ? ('📁 ' + (uploadLabel.length > 16 ? uploadLabel.substring(0, 14) + '...' : uploadLabel))
+                    : '📁 Upload Media';
+            }
+            const pauseBtn = document.getElementById('pause-btn');
+            if (pauseBtn) {
+                pauseBtn.disabled = cloudMode === 'image';
+                pauseBtn.classList.toggle('is-paused', cloudPaused);
+                pauseBtn.innerText = cloudPaused ? '▶ Resume' : '⏸ Pause';
+            }
+            updateLiveBadge(!cloudPaused, cloudMode);
+        }
+
+        async function runCloudFrameLoop(expectedGen, sourceLabel) {
+            if (cloudActiveLoopGen === expectedGen) return;
+            cloudActiveLoopGen = expectedGen;
+            const video = document.getElementById('cloud-video');
+            if (!cloudCanvas) cloudCanvas = document.createElement('canvas');
+            const ctx = cloudCanvas.getContext('2d');
+            let lastFrameTs = performance.now();
+
+            try {
+                while (IS_CLOUD && expectedGen === cloudLoopGen && cloudMode === 'video' && !cloudPaused && !document.hidden) {
+                    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+                        await new Promise(r => setTimeout(r, 80));
+                        continue;
+                    }
+                    const maxW = 640;
+                    const scale = Math.min(1, maxW / video.videoWidth);
+                    cloudCanvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+                    cloudCanvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+                    ctx.drawImage(video, 0, 0, cloudCanvas.width, cloudCanvas.height);
+
+                    const blob = await new Promise(resolve => cloudCanvas.toBlob(resolve, 'image/jpeg', 0.72));
+                    if (!blob || expectedGen !== cloudLoopGen) break;
+
+                    const opts = cloudGetOptions();
+                    const fd = new FormData();
+                    fd.append('file', blob, 'frame.jpg');
+                    fd.append('confidence', String(opts.confidence));
+                    fd.append('show_debug', opts.show_debug ? '1' : '0');
+                    fd.append('jacket_mode', opts.jacket_mode);
+
+                    const res = await fetch('/api/detect_frame', { method: 'POST', body: fd });
+                    if (expectedGen !== cloudLoopGen || cloudMode !== 'video') break;
+                    if (res.ok) {
+                        const data = await res.json();
+                        if (data.status === 'ok' && expectedGen === cloudLoopGen) {
+                            const nowTs = performance.now();
+                            const fps = 1000.0 / Math.max(1, nowTs - lastFrameTs);
+                            lastFrameTs = nowTs;
+                            cloudApplyInferenceResult(data, sourceLabel, fps, false);
+                        }
+                    }
+                    await new Promise(r => setTimeout(r, 40));
+                }
+            } catch (err) {
+                // Transient network errors pause loop until next source action
+            } finally {
+                if (cloudActiveLoopGen === expectedGen) {
+                    cloudActiveLoopGen = 0;
+                }
+            }
+        }
+
+        async function resizeImageIfNeeded(file) {
+            if (file.size <= 3600000) return file;
+            return await new Promise((resolve) => {
+                const url = URL.createObjectURL(file);
+                const img = new Image();
+                img.onload = () => {
+                    URL.revokeObjectURL(url);
+                    const maxSide = 1280;
+                    const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+                    const c = document.createElement('canvas');
+                    c.width = Math.max(1, Math.round(img.width * scale));
+                    c.height = Math.max(1, Math.round(img.height * scale));
+                    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+                    c.toBlob((blob) => resolve(blob || file), 'image/jpeg', 0.88);
+                };
+                img.onerror = () => {
+                    URL.revokeObjectURL(url);
+                    resolve(file);
+                };
+                img.src = url;
+            });
+        }
+
+        async function cloudDetectStaticBlob(blob, fileName) {
+            const opts = cloudGetOptions();
+            const fd = new FormData();
+            fd.append('file', blob, fileName);
+            fd.append('confidence', String(opts.confidence));
+            fd.append('show_debug', opts.show_debug ? '1' : '0');
+            fd.append('jacket_mode', opts.jacket_mode);
+            const res = await fetch('/api/detect_image', { method: 'POST', body: fd });
+            const result = await res.json();
+            if (!res.ok || result.status !== 'ok') {
+                throw new Error(result.message || 'Detection failed');
+            }
+            const fps = result.latency_ms > 0 ? (1000.0 / result.latency_ms) : 0.0;
+            cloudApplyInferenceResult(result, result.source || fileName, fps, true);
+        }
+
+        async function cloudReprocessStatic() {
+            if (!IS_CLOUD || cloudMode !== 'image') return;
+            try {
+                if (cloudStaticBlob) {
+                    await cloudDetectStaticBlob(cloudStaticBlob, cloudStaticName || 'uploaded_image.jpg');
+                } else if (cloudStaticUrl) {
+                    await uploadImageUrl(cloudStaticUrl);
+                }
+            } catch (err) {}
         }
 
         async function clearViolationLog() {
             uiEvents = [];
+            if (IS_CLOUD) {
+                const nowMs = Date.now();
+                for (const inc of cloudIncidents) {
+                    if (inc.status === 'active' && inc.track_id != null) {
+                        cloudSnoozed[inc.track_id] = nowMs + 45000;
+                    }
+                }
+                cloudIncidents = [];
+                renderEvents();
+                return;
+            }
             renderEvents();
             try {
                 await fetch('/api/clear_events', { method: 'POST' });
@@ -2289,6 +2770,25 @@ HTML_PAGE = r"""
         }
 
         async function togglePause() {
+            if (IS_CLOUD) {
+                if (cloudMode === 'image') return;
+                cloudPaused = !cloudPaused;
+                const video = document.getElementById('cloud-video');
+                if (video) {
+                    if (cloudPaused) video.pause();
+                    else video.play().catch(() => {});
+                }
+                const pauseBtn = document.getElementById('pause-btn');
+                if (pauseBtn) {
+                    pauseBtn.classList.toggle('is-paused', cloudPaused);
+                    pauseBtn.innerText = cloudPaused ? '▶ Resume' : '⏸ Pause';
+                }
+                updateLiveBadge(!cloudPaused, cloudMode);
+                if (!cloudPaused) {
+                    runCloudFrameLoop(cloudLoopGen, document.getElementById('source-indicator').innerText.replace(/^Source:\s*/, ''));
+                }
+                return;
+            }
             const res = await fetch('/api/toggle_pause', { method: 'POST' });
             if (res.ok) {
                 await fetchStats();
@@ -2305,8 +2805,48 @@ HTML_PAGE = r"""
         async function setSource(type) {
             const isWebcam = type === 'webcam';
             uiEvents = [];
-            renderEvents();
+            if (IS_CLOUD) {
+                cloudStopMedia();
+                cloudIncidents = [];
+                cloudSnoozed = {};
+                cloudStaticBlob = null;
+                cloudStaticUrl = '';
+                cloudMode = 'video';
+                cloudPaused = false;
+                renderEvents();
 
+                const video = document.getElementById('cloud-video');
+                if (isWebcam) {
+                    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                        alert('Browser webcam requires HTTPS or localhost.');
+                        return setSource('video');
+                    }
+                    try {
+                        cloudMediaStream = await navigator.mediaDevices.getUserMedia({
+                            video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } },
+                            audio: false
+                        });
+                        video.srcObject = cloudMediaStream;
+                        await video.play();
+                        cloudSetActiveButtons('webcam');
+                        document.getElementById('source-indicator').innerText = 'Source: Browser Camera';
+                        runCloudFrameLoop(cloudLoopGen, 'Browser Camera');
+                    } catch (err) {
+                        alert('Could not access browser camera: ' + err.message + '. Switching to Demo Video.');
+                        return setSource('video');
+                    }
+                } else {
+                    video.src = '/sample.mp4';
+                    video.loop = true;
+                    await video.play().catch(() => {});
+                    cloudSetActiveButtons('video');
+                    document.getElementById('source-indicator').innerText = 'Source: sample.mp4';
+                    runCloudFrameLoop(cloudLoopGen, 'sample.mp4');
+                }
+                return;
+            }
+
+            renderEvents();
             document.getElementById('btn-cam').classList.toggle('active', isWebcam);
             document.getElementById('btn-demo').classList.toggle('active', !isWebcam);
             const btnUpload = document.getElementById('btn-upload');
@@ -2351,10 +2891,61 @@ HTML_PAGE = r"""
 
         async function uploadFile(file) {
             const fileName = file.name && file.name.trim() ? file.name : 'pasted_image.png';
+            const statusEl = document.getElementById('upload-status');
+
+            if (IS_CLOUD) {
+                const ext = fileName.includes('.') ? fileName.split('.').pop().toLowerCase() : '';
+                const isVideo = (file.type && file.type.startsWith('video/')) || ['mp4', 'avi', 'mov', 'mkv', 'webm', 'm4v'].includes(ext);
+                if (isVideo) {
+                    cloudStopMedia();
+                    cloudIncidents = [];
+                    cloudSnoozed = {};
+                    cloudStaticBlob = null;
+                    cloudStaticUrl = '';
+                    cloudMode = 'video';
+                    cloudPaused = false;
+                    cloudObjectUrl = URL.createObjectURL(file);
+                    const video = document.getElementById('cloud-video');
+                    video.src = cloudObjectUrl;
+                    video.loop = true;
+                    try {
+                        await video.play();
+                    } catch (err) {
+                        cloudStopMedia();
+                        alert('Browser cannot play this video codec. Please use MP4 (H.264) or WebM.');
+                        return;
+                    }
+                    cloudSetActiveButtons('upload', fileName);
+                    document.getElementById('source-indicator').innerText = 'Source: ' + fileName;
+                    runCloudFrameLoop(cloudLoopGen, fileName);
+                    return;
+                }
+
+                if (statusEl) {
+                    statusEl.innerText = 'Analyzing ' + fileName + '...';
+                    statusEl.style.display = 'flex';
+                }
+                try {
+                    cloudStopMedia();
+                    cloudMode = 'image';
+                    cloudPaused = false;
+                    const prepared = await resizeImageIfNeeded(file);
+                    cloudStaticBlob = prepared;
+                    cloudStaticName = fileName;
+                    cloudStaticUrl = '';
+                    cloudSetActiveButtons('upload', fileName);
+                    await cloudDetectStaticBlob(prepared, fileName);
+                } catch (err) {
+                    alert('Upload Error: ' + err.message);
+                } finally {
+                    if (statusEl) setTimeout(() => { statusEl.style.display = 'none'; }, 1200);
+                }
+                return;
+            }
+
             const formData = new FormData();
             formData.append('file', file, fileName);
 
-            const statusEl = document.getElementById('upload-status');
             if (statusEl) {
                 statusEl.innerText = 'Analyzing ' + fileName + '...';
                 statusEl.style.display = 'flex';
@@ -2396,6 +2987,32 @@ HTML_PAGE = r"""
             }
 
             try {
+                if (IS_CLOUD) {
+                    cloudStopMedia();
+                    cloudMode = 'image';
+                    cloudPaused = false;
+                    cloudStaticBlob = null;
+                    cloudStaticUrl = url;
+                    const opts = cloudGetOptions();
+                    const res = await fetch('/api/detect_url', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ url: url, ...opts })
+                    });
+                    const result = await res.json();
+                    if (res.ok && result.status === 'ok') {
+                        const input = document.getElementById('image-url-input');
+                        if (input) input.value = '';
+                        const srcName = result.source || 'internet_image';
+                        cloudSetActiveButtons('upload', srcName);
+                        const fps = result.latency_ms > 0 ? (1000.0 / result.latency_ms) : 0.0;
+                        cloudApplyInferenceResult(result, srcName, fps, true);
+                    } else {
+                        alert('URL Detection Error: ' + (result.message || 'Could not detect image'));
+                    }
+                    return;
+                }
+
                 const res = await fetch('/api/upload_url', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -2511,46 +3128,191 @@ HTML_PAGE = r"""
             }
         });
 
-        async function updateConfidence(val) {
+        let confDebounceTimer = null;
+
+        function previewConfidence(val) {
             document.getElementById('conf-val').innerText = val + '%';
+            clearTimeout(confDebounceTimer);
+            confDebounceTimer = setTimeout(() => updateConfidence(val), 180);
+        }
+
+        async function updateConfidence(val) {
+            clearTimeout(confDebounceTimer);
+            document.getElementById('conf-val').innerText = val + '%';
+            if (IS_CLOUD) {
+                await cloudReprocessStatic();
+                return;
+            }
             await fetch('/api/set_conf', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ confidence: val / 100.0 })
             });
+            await fetchStats();
+            await fetchEvents();
         }
 
         async function updateDebug(val) {
+            if (IS_CLOUD) {
+                await cloudReprocessStatic();
+                return;
+            }
             await fetch('/api/set_debug', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ show_debug: val })
             });
+            await fetchStats();
         }
 
         async function updateJacketMode(val) {
+            if (IS_CLOUD) {
+                await cloudReprocessStatic();
+                return;
+            }
             await fetch('/api/set_jacket_mode', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ jacket_mode: val })
             });
-            fetchStats();
+            await fetchStats();
+            await fetchEvents();
         }
 
-        // Poll stats every 500ms and events every 1.5s
-        setInterval(fetchStats, 500);
-        setInterval(fetchEvents, 1500);
-        fetchStats();
-        fetchEvents();
+        if (IS_CLOUD) {
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden && cloudMode === 'video' && !cloudPaused) {
+                    const label = document.getElementById('source-indicator').innerText.replace(/^Source:\s*/, '');
+                    runCloudFrameLoop(cloudLoopGen, label);
+                }
+            });
+            setSource('video');
+        } else {
+            refreshVideoFeed();
+            // Poll stats every 500ms and events every 1.5s
+            setInterval(fetchStats, 500);
+            setInterval(fetchEvents, 1500);
+            fetchStats();
+            fetchEvents();
+        }
     </script>
 </body>
 </html>
 """
 
 # ==================== FLASK ROUTES ====================
+def _parse_infer_options(payload=None):
+    data = payload or {}
+    conf = data.get("confidence")
+    dbg = data.get("show_debug")
+    jacket = data.get("jacket_mode")
+    if isinstance(dbg, str):
+        dbg = dbg.strip().lower() in {"1", "true", "yes", "on"}
+    elif dbg is not None:
+        dbg = bool(dbg)
+    conf_val = None
+    if conf not in (None, ""):
+        try:
+            parsed_conf = float(conf)
+            if np.isfinite(parsed_conf):
+                conf_val = parsed_conf
+        except (TypeError, ValueError):
+            conf_val = None
+    jacket_val = str(jacket) if jacket else None
+    return conf_val, dbg, jacket_val
+
+
+@app.errorhandler(413)
+def handle_large_upload(_err):
+    limit_label = "4.5 MB" if IS_CLOUD else "250 MB"
+    return jsonify({"status": "error", "message": f"Uploaded payload exceeds {limit_label} limit."}), 413
+
+
+@app.route("/healthz")
+def healthz():
+    return jsonify({"status": "ok", "mode": "cloud" if IS_CLOUD else "local"})
+
+
+@app.route("/sample.mp4")
+def serve_sample_video():
+    return send_from_directory(str(ROOT), "sample.mp4", conditional=True)
+
+
 @app.route("/")
 def index():
-    return render_template_string(HTML_PAGE)
+    html = HTML_PAGE.replace("__IS_CLOUD__", "true" if IS_CLOUD else "false")
+    return Response(html, mimetype="text/html")
+
+
+@app.route("/api/detect_frame", methods=["POST"])
+def api_detect_frame():
+    img_bytes = None
+    opts_src = {}
+    if "file" in request.files:
+        img_bytes = request.files["file"].read()
+        opts_src = request.form
+    else:
+        data = request.get_json(silent=True) or {}
+        opts_src = data
+        b64_payload = str(data.get("image_b64", "")).strip()
+        if b64_payload:
+            if "," in b64_payload:
+                b64_payload = b64_payload.split(",", 1)[1]
+            try:
+                img_bytes = base64.b64decode(b64_payload)
+            except Exception:
+                return jsonify({"status": "error", "message": "Invalid base64 frame data"}), 400
+
+    frame = _decode_image_bytes(img_bytes) if img_bytes else None
+    if frame is None:
+        return jsonify({"status": "error", "message": "Failed to decode frame"}), 400
+
+    conf_val, dbg_val, jacket_val = _parse_infer_options(opts_src)
+    result = manager.infer_stateless_frame(
+        frame, confidence=conf_val, show_debug=dbg_val, jacket_mode=jacket_val, jpeg_quality=78
+    )
+    return jsonify(result)
+
+
+@app.route("/api/detect_image", methods=["POST"])
+def api_detect_image():
+    if "file" not in request.files:
+        return jsonify({"status": "error", "message": "No image file uploaded"}), 400
+    file = request.files["file"]
+    filename = (file.filename or "uploaded_image.jpg")[:64]
+    frame = _decode_image_bytes(file.read())
+    if frame is None:
+        return jsonify({"status": "error", "message": "Failed to decode image (unsupported format or corrupted file)"}), 400
+
+    conf_val, dbg_val, jacket_val = _parse_infer_options(request.form)
+    result = manager.infer_stateless_frame(
+        frame, confidence=conf_val, show_debug=dbg_val, jacket_mode=jacket_val, jpeg_quality=88
+    )
+    result["type"] = "image"
+    result["source"] = filename
+    return jsonify(result)
+
+
+@app.route("/api/detect_url", methods=["POST"])
+def api_detect_url():
+    data = request.get_json(silent=True) or {}
+    raw_url = str(data.get("url", "")).strip()
+    try:
+        img_bytes, filename = _fetch_url_image(raw_url)
+    except ValueError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
+
+    frame = _decode_image_bytes(img_bytes)
+    if frame is None:
+        return jsonify({"status": "error", "message": "Failed to decode downloaded image"}), 400
+
+    conf_val, dbg_val, jacket_val = _parse_infer_options(data)
+    result = manager.infer_stateless_frame(
+        frame, confidence=conf_val, show_debug=dbg_val, jacket_mode=jacket_val, jpeg_quality=88
+    )
+    result["type"] = "image"
+    result["source"] = filename
+    return jsonify(result)
 
 @app.route("/video_feed")
 def video_feed():
@@ -2558,7 +3320,8 @@ def video_feed():
 
 @app.route("/api/stats")
 def api_stats():
-    return jsonify(manager.latest_stats)
+    with manager.lock:
+        return jsonify(dict(manager.latest_stats))
 
 @app.route("/api/events")
 def api_events():
@@ -2635,8 +3398,8 @@ def api_set_debug():
 @app.route("/api/set_jacket_mode", methods=["POST"])
 def api_set_jacket_mode():
     data = request.get_json() or {}
-    manager.set_jacket_mode(str(data.get("jacket_mode", "smart")))
-    return jsonify({"status": "ok", "jacket_mode": manager.jacket_mode})
+    mode = manager.set_jacket_mode(str(data.get("jacket_mode", "smart")))
+    return jsonify({"status": "ok", "jacket_mode": mode})
 
 @app.route("/api/toggle_pause", methods=["POST"])
 def api_toggle_pause():
@@ -2652,14 +3415,15 @@ def open_browser(port=5000):
 
 
 if __name__ == "__main__":
-    lan_mode = "--lan" in sys.argv
+    lan_mode = "--lan" in sys.argv or IS_CLOUD
     bind_host = "0.0.0.0" if lan_mode else "127.0.0.1"
-    server_port = 5000
+    env_port = os.environ.get("PORT", "")
+    server_port = int(env_port) if env_port.isdigit() else 5000
     if "--port" in sys.argv:
         idx = sys.argv.index("--port")
         if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit():
             server_port = int(sys.argv[idx + 1])
-    if "--no-browser" not in sys.argv:
+    if "--no-browser" not in sys.argv and not IS_CLOUD:
         threading.Thread(target=open_browser, args=(server_port,), daemon=True).start()
     print("========================================================")
     print("  Kora — Real-Time PPE Safety Dashboard Active")

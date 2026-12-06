@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 import cv2
 from PIL import Image, ImageTk
 import yaml
-from detect import LatestFrameGrabber, is_live_source, parse_source
+from detect import LatestFrameGrabber, is_live_source, resolve_source
 from src.pipeline import PPEPipeline
 
 ROOT = Path(__file__).resolve().parent
@@ -310,7 +310,7 @@ class PPEDesktopApp:
             return 0
         val = self.video_path_var.get().strip()
         if not val:
-            return "sample.mp4" if (ROOT / "sample.mp4").exists() else 0
+            return str(ROOT / "sample.mp4") if (ROOT / "sample.mp4").exists() else 0
         return val
 
     def _browse_video(self):
@@ -360,7 +360,8 @@ class PPEDesktopApp:
             return
 
         source = self._get_active_source()
-        if isinstance(source, str) and not Path(source).exists() and not source.isdigit():
+        resolved = resolve_source(source)
+        if isinstance(resolved, str) and not is_live_source(resolved) and not Path(resolved).exists():
             messagebox.showerror("Video Not Found", f"Video file not found:\n{source}\n\nPlease select a valid video or choose Live Camera.")
             return
 
@@ -385,6 +386,11 @@ class PPEDesktopApp:
         log_csv_path = ROOT / "outputs" / "violations.csv"
         screenshot_dir = ROOT / "outputs" / "screenshots"
 
+        live = False
+        grabber = None
+        cap = None
+        writer = None
+        pipeline = None
         try:
             pipeline = PPEPipeline.from_config(
                 self.cfg,
@@ -398,7 +404,7 @@ class PPEDesktopApp:
             pipeline.audio_alert = bool(self.audio_var.get())
             self._active_pipeline = pipeline
 
-            parsed = parse_source(source)
+            parsed = resolve_source(source)
             live = is_live_source(parsed)
 
             if live:
@@ -415,14 +421,13 @@ class PPEDesktopApp:
                     return
                 fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
 
-            writer = None
             if out_video_path:
                 out_video_path.parent.mkdir(parents=True, exist_ok=True)
 
             while not self._stop_event.is_set():
                 if live:
-                    frame = grabber.read(timeout=1.0)
-                    if frame is None:
+                    ok, frame = grabber.read(timeout=1.0)
+                    if not ok or frame is None:
                         continue
                     event_time = None
                 else:
@@ -430,8 +435,7 @@ class PPEDesktopApp:
                     if not ok:
                         # Video completed - loop or finish cleanly
                         break
-                    frame_pos = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
-                    event_time = datetime.fromtimestamp(frame_pos)
+                    event_time = float(cap.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0
 
                 annotated, records = pipeline.process_frame(frame, event_time=event_time, fps=fps)
 
@@ -450,21 +454,21 @@ class PPEDesktopApp:
         except Exception as exc:
             self._ui_queue.put(("error", f"Runtime Error during monitoring:\n{exc}"))
         finally:
-            if live:
+            if grabber is not None:
                 try:
                     grabber.release()
                 except Exception:
                     pass
-            else:
+            if cap is not None:
                 try:
                     cap.release()
                 except Exception:
                     pass
             if writer is not None:
                 writer.release()
-            if self._active_pipeline is not None:
-                self._active_pipeline.close()
-                self._active_pipeline = None
+            self._active_pipeline = None
+            if pipeline is not None:
+                pipeline.close()
             self._ui_queue.put(("stopped", None))
 
     def _poll_updates(self):
@@ -558,11 +562,13 @@ class PPEDesktopApp:
         self._event_rows = recent
 
         current_items = self.tree.get_children()
-        # Fast update check: if same length and same first row, skip rebuild
+        # Fast update check: if same length and same top row tuple, skip rebuild
         if len(current_items) == len(recent) and recent:
             first_val = self.tree.item(current_items[0], "values")
-            t_str = recent[0].get("timestamp", "").split("T")[-1][:8]
-            if first_val and first_val[0] == t_str:
+            ts0 = recent[0].get("timestamp", "")
+            t_str = ts0.split("T")[-1][:8] if "T" in ts0 else ts0[-8:]
+            expected = (t_str, f"W{recent[0].get('worker_id', '?')}", recent[0].get("violation", "").replace("_", " ").title())
+            if first_val and tuple(first_val) == expected:
                 return
 
         for it in current_items:

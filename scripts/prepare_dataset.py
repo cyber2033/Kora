@@ -69,6 +69,10 @@ def _discover_splits(source_root):
             (source_root / "val" / "images", source_root / "val" / "labels"),
             (source_root / "valid" / "images", source_root / "valid" / "labels"),
         ],
+        "test": [
+            (source_root / "images" / "test", source_root / "labels" / "test"),
+            (source_root / "test" / "images", source_root / "test" / "labels"),
+        ],
     }
     for split, pairs in candidates.items():
         for img_dir, lbl_dir in pairs:
@@ -79,9 +83,10 @@ def _discover_splits(source_root):
 
 
 def _build_id_map(data_yaml_path):
-    """Map source class IDs to canonical IDs (0=person, 1=helmet, 2=safety_vest)."""
+    """Map source class IDs to canonical IDs (0=person, 1=helmet, 2=safety_vest, 3=no_helmet, 4=no_safety_vest)."""
+    default_map = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4}
     if not data_yaml_path.exists():
-        return {0: 0, 1: 1, 2: 2}, {}
+        return default_map, {}
 
     with open(data_yaml_path, "r", encoding="utf-8") as f:
         meta = yaml.safe_load(f) or {}
@@ -92,7 +97,7 @@ def _build_id_map(data_yaml_path):
     elif isinstance(raw_names, dict):
         id_to_name = {int(k): v for k, v in raw_names.items()}
     else:
-        return {0: 0, 1: 1, 2: 2}, {}
+        return default_map, {}
 
     id_map = {}
     ignored = {}
@@ -147,9 +152,10 @@ def audit_dataset(dataset_root):
     """Audit dataset/images and dataset/labels for integrity, balance, and train/val leaks."""
     splits = _discover_splits(dataset_root)
     summary = {"splits": {}, "train_val_duplicates": []}
-    hashes = {"train": {}, "val": {}}
+    hashes = {"train": {}, "val": {}, "test": {}}
 
-    for split in ("train", "val"):
+    splits_to_audit = ["train", "val"] + (["test"] if "test" in splits else [])
+    for split in splits_to_audit:
         if split not in splits:
             summary["splits"][split] = {"error": "split directories missing"}
             continue
@@ -217,7 +223,7 @@ def import_and_remap(source_root, target_root):
 
     id_map, ignored = _build_id_map(source_root / "data.yaml")
     if ignored:
-        print(f"[INFO] Ignored source classes (not in canonical 3 classes): {ignored}")
+        print(f"[INFO] Ignored source classes (not in canonical 5 classes): {ignored}")
 
     totals = {"images": 0, "dropped_classes": 0, "invalid_rows": 0, "clamped_boxes": 0}
     for split, (src_imgs, src_lbls) in splits.items():

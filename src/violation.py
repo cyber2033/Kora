@@ -96,6 +96,17 @@ def assign_one_to_one(regions, ppe_items, min_coverage=0.45):
     return matches
 
 
+def _resolve_ppe_presence(idx, pos_matches, pos_items, neg_matches, neg_items):
+    """Resolve overlapping positive and negative PPE matches by confidence score."""
+    if idx not in pos_matches:
+        return False
+    if idx not in neg_matches:
+        return True
+    pos_conf = float(pos_items[pos_matches[idx]].get("confidence", 0.0))
+    neg_conf = float(neg_items[neg_matches[idx]].get("confidence", 0.0))
+    return pos_conf >= neg_conf
+
+
 @dataclass
 class _PPEHysteresisState:
     """Tracks per-worker missing history and hysteresis transitions for one PPE item."""
@@ -209,9 +220,19 @@ class ViolationEngine:
         # Separate keys avoid merging multiple untracked people in one frame.
         return ("untracked", idx)
 
-    def evaluate(self, people, helmets, vests, missing_helmets=None, missing_vests=None, frame_shape=None):
-        """Return worker records with 1-to-1 PPE matches and hysteresis states."""
-        self._step += 1
+    def evaluate(
+        self,
+        people,
+        helmets,
+        vests,
+        missing_helmets=None,
+        missing_vests=None,
+        frame_shape=None,
+        update_history=True,
+    ):
+        """Return worker records with 1-to-1 PPE matches and optional hysteresis updates."""
+        if update_history:
+            self._step += 1
         regions = [compute_body_regions(p["box"], adaptive=self.adaptive_regions) for p in people]
         head_regions = [r[0] for r in regions]
         torso_regions = [r[1] for r in regions]
@@ -227,8 +248,8 @@ class ViolationEngine:
         records = []
         for idx, person in enumerate(people):
             x1, y1, x2, y2 = map(float, person["box"])
-            has_helmet = idx in helmet_matches and idx not in missing_helmet_matches
-            has_vest = idx in vest_matches and idx not in missing_vest_matches
+            has_helmet = _resolve_ppe_presence(idx, helmet_matches, helmets, missing_helmet_matches, missing_helmets)
+            has_vest = _resolve_ppe_presence(idx, vest_matches, vests, missing_vest_matches, missing_vests)
 
             # Close-up webcam / bottom-cropped upper-shoulder view: skip false No-Vest
             # when torso is cut off below frame and no explicit NO-Safety Vest is seen.
@@ -240,19 +261,32 @@ class ViolationEngine:
                 and idx not in missing_vest_matches
             )
 
-            key = self._track_key(person, idx)
-            entry = self._get_track_state(key)
-            helmet_viol, helmet_status = entry["helmet"].update(has_helmet)
-            if torso_clipped:
-                vest_viol, vest_status = False, "COMPLIANT"
-                has_vest_eval = True
-            else:
-                vest_viol, vest_status = entry["vest"].update(has_vest)
-                has_vest_eval = has_vest
+            if update_history:
+                key = self._track_key(person, idx)
+                entry = self._get_track_state(key)
+                helmet_viol, helmet_status = entry["helmet"].update(has_helmet)
+                if torso_clipped:
+                    vest_viol, vest_status = False, "COMPLIANT"
+                    has_vest_eval = True
+                else:
+                    vest_viol, vest_status = entry["vest"].update(has_vest)
+                    has_vest_eval = has_vest
 
-            now_violating = helmet_viol or vest_viol
-            entered_violation = now_violating and not entry["was_violating"]
-            entry["was_violating"] = now_violating
+                now_violating = helmet_viol or vest_viol
+                entered_violation = now_violating and not entry["was_violating"]
+                entry["was_violating"] = now_violating
+            else:
+                helmet_viol = not has_helmet
+                helmet_status = "VIOLATION" if helmet_viol else "COMPLIANT"
+                if torso_clipped:
+                    vest_viol, vest_status = False, "COMPLIANT"
+                    has_vest_eval = True
+                else:
+                    vest_viol = not has_vest
+                    vest_status = "VIOLATION" if vest_viol else "COMPLIANT"
+                    has_vest_eval = has_vest
+                now_violating = helmet_viol or vest_viol
+                entered_violation = now_violating
 
             if now_violating:
                 overall_state = "VIOLATION"
@@ -266,8 +300,8 @@ class ViolationEngine:
             head_box, torso_box = regions[idx]
             h_box = tuple(map(int, helmets[helmet_matches[idx]]["box"])) if has_helmet else None
             v_box = tuple(map(int, vests[vest_matches[idx]]["box"])) if has_vest else None
-            mh_box = tuple(map(int, missing_helmets[missing_helmet_matches[idx]]["box"])) if idx in missing_helmet_matches else None
-            mv_box = tuple(map(int, missing_vests[missing_vest_matches[idx]]["box"])) if idx in missing_vest_matches else None
+            mh_box = tuple(map(int, missing_helmets[missing_helmet_matches[idx]]["box"])) if (idx in missing_helmet_matches and not has_helmet) else None
+            mv_box = tuple(map(int, missing_vests[missing_vest_matches[idx]]["box"])) if (idx in missing_vest_matches and not has_vest) else None
 
             records.append({
                 "track_id": person.get("track_id"),
@@ -291,5 +325,6 @@ class ViolationEngine:
                 "entered_violation": entered_violation,
             })
 
-        self._evict_stale_tracks()
+        if update_history:
+            self._evict_stale_tracks()
         return records

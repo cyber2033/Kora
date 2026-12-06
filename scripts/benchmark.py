@@ -3,6 +3,7 @@ import argparse
 import csv
 from pathlib import Path
 import platform
+import sys
 import time
 import cv2
 import numpy as np
@@ -10,6 +11,10 @@ import torch
 from ultralytics import YOLO
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.pipeline import _configure_cpu_threads, _optimize_onnx_backend
 
 
 def _load_frames(source, count, imgsz):
@@ -33,9 +38,12 @@ def _load_frames(source, count, imgsz):
 
 def benchmark_model(model_path, frames, imgsz=640, conf=0.35, warmup=5):
     """Measure warmup-adjusted inference latency and FPS for one model file."""
+    _configure_cpu_threads()
     model = YOLO(str(model_path), task="detect")
     for idx in range(min(warmup, len(frames))):
         model.predict(frames[idx], imgsz=imgsz, conf=conf, verbose=False)
+        if idx == 0:
+            _optimize_onnx_backend(model, model_path, intra_threads=4)
 
     latencies_ms = []
     for frame in frames:

@@ -12,5 +12,7 @@ outputs/*
 !outputs/.gitkeep
 dataset/images/*
 dataset/labels/*
-uploaded_input.mp4
+uploaded_input*.mp4
 .robot_calibration.json
+.vercel
+.env*

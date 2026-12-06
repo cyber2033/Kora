@@ -133,14 +133,14 @@ def verify_torso_jacket(frame, torso_box, mode="smart"):
 
     # 1. Retro-reflective silver/white safety bands on black, navy, blue, red, or two-tone jackets
     if med_v < 165.0:
-        strip_thresh = max(165.0, med_v + 55.0)
+        strip_thresh = max(175.0, med_v + 60.0)
         refl_mask = (v >= strip_thresh) & (s <= 85)
         refl_frac = float(refl_mask.mean())
-        if 0.04 <= refl_frac <= 0.38:
+        if 0.05 <= refl_frac <= 0.38:
             row_cov = refl_mask.mean(axis=1)
             col_cov = refl_mask.mean(axis=0)
-            has_h_bands = int(np.sum(row_cov >= 0.34)) >= max(3, int(ch * 0.05))
-            has_v_bands = int(np.sum(col_cov >= 0.34)) >= max(3, int(cw * 0.05))
+            has_h_bands = int(np.sum(row_cov >= 0.36)) >= max(4, int(ch * 0.08))
+            has_v_bands = int(np.sum(col_cov >= 0.36)) >= max(4, int(cw * 0.08))
             if has_h_bands or has_v_bands:
                 return True, "REFLECTIVE JACKET"
 
@@ -185,6 +185,31 @@ class WorkerMemoryTracker:
             rec["remembered"] = True
         return rec
 
+    def resolve_track_ids(self, people):
+        """Reconcile tracker IDs with active memory tracks before violation hysteresis runs."""
+        reserved = {
+            p["track_id"]
+            for p in people
+            if p.get("track_id") is not None and p["track_id"] in self.tracks
+        }
+        for person in people:
+            tid = person.get("track_id")
+            if tid is not None and tid in self.tracks:
+                continue
+            cur_box = list(map(float, person["box"]))
+            best_tid = None
+            best_iou = 0.25
+            for memory_tid, entry in self.tracks.items():
+                if memory_tid in reserved:
+                    continue
+                iou = _box_iou(cur_box, entry["box"])
+                if iou > best_iou:
+                    best_iou = iou
+                    best_tid = memory_tid
+            if best_tid is not None:
+                person["track_id"] = best_tid
+                reserved.add(best_tid)
+
     def update_with_detections(self, records):
         """Update tracker with fresh detection records from YOLO."""
         matched_track_ids = set()
@@ -198,7 +223,7 @@ class WorkerMemoryTracker:
             cur_cy = (cur_box[1] + cur_box[3]) / 2.0
 
             best_tid = None
-            if tid is not None and tid in self.tracks:
+            if tid is not None and tid in self.tracks and tid not in matched_track_ids:
                 best_tid = tid
             else:
                 best_iou = 0.25
@@ -223,7 +248,7 @@ class WorkerMemoryTracker:
                 entry["box"] = cur_box
                 entry["velocity"] = [vx, vy]
                 entry["lost_count"] = 0
-                entry["record"] = record
+                entry["record"] = dict(record)
                 matched_track_ids.add(best_tid)
             else:
                 assigned_id = tid if tid is not None else self._next_fallback_id
@@ -234,7 +259,7 @@ class WorkerMemoryTracker:
                     "box": cur_box,
                     "velocity": [0.0, 0.0],
                     "lost_count": 0,
-                    "record": record,
+                    "record": dict(record),
                 }
                 matched_track_ids.add(assigned_id)
             updated_records.append(record)
@@ -438,6 +463,8 @@ class PPEPipeline:
                 aspect = bh / bw
                 if aspect >= min_aspect and float(confidence) >= min_human_conf and bh >= 24 and bw >= 16:
                     people.append(item)
+            elif float(confidence) < float(conf_thresh):
+                continue
             elif name in {"helmet", "hardhat", "hard_hat", "safety_helmet"}:
                 helmets.append(item)
             elif name in {"safety_vest", "vest", "safetyvest", "reflective_vest"}:
@@ -583,7 +610,7 @@ class PPEPipeline:
             if hasattr(tr, "reset"):
                 tr.reset()
 
-    def process_frame(self, frame, event_time=None, fps=None, is_static=False):
+    def process_frame(self, frame, event_time=None, fps=None, is_static=False, log_events=None):
         """Track detections in one BGR frame, evaluate PPE & zones, and log evidence."""
         self.frame_count += 1
         t0 = time.perf_counter()
@@ -601,14 +628,19 @@ class PPEPipeline:
                     result, conf_thresh=eff_conf, min_aspect=0.38
                 )
             else:
+                det_conf = max(0.22, min(self.conf, float(self.conf) * 0.70))
                 result = self.model.track(
                     frame, persist=True, tracker=self.tracker, imgsz=self.imgsz,
-                    conf=self.conf, iou=self.iou, verbose=False
+                    conf=det_conf, iou=self.iou, verbose=False
                 )[0]
                 people, helmets, vests, missing_helmets, missing_vests = self._extract_detections(
                     result, conf_thresh=self.conf, min_aspect=0.55
                 )
+                self.memory_tracker.resolve_track_ids(people)
             people = self._verify_humans(frame, people, is_static=is_static)
+            if is_static:
+                for static_idx, person in enumerate(people, start=1):
+                    person["track_id"] = static_idx
 
             # Hybrid reflective-stripe / multi-type jacket verification on worker torsos
             verified_jacket_labels = []
@@ -642,6 +674,7 @@ class PPEPipeline:
                 missing_helmets=missing_helmets,
                 missing_vests=missing_vests,
                 frame_shape=frame.shape,
+                update_history=not is_static,
             )
             if verified_jacket_labels:
                 for rec in raw_records:
@@ -689,6 +722,7 @@ class PPEPipeline:
                 alpha=0.62,
             )
 
+        should_log = (not is_static) if log_events is None else bool(log_events)
         current_violations = 0
         any_new_alert = False
         for idx, record in enumerate(records, start=1):
@@ -700,16 +734,8 @@ class PPEPipeline:
 
             labels = []
             violations_to_log = []
-
-            # If static image, evaluate instant compliance directly without 3-frame hysteresis delay
-            if is_static:
-                no_helmet = not record.get("has_helmet", False)
-                no_vest = not record.get("has_vest", False)
-                record["helmet_violation"] = no_helmet
-                record["vest_violation"] = no_vest
-            else:
-                no_helmet = record.get("helmet_violation", False)
-                no_vest = record.get("vest_violation", False)
+            no_helmet = record.get("helmet_violation", False)
+            no_vest = record.get("vest_violation", False)
 
             if no_helmet:
                 labels.append("NO HELMET")
@@ -722,12 +748,11 @@ class PPEPipeline:
                 violations_to_log.append("restricted_zone")
 
             is_bad = bool(violations_to_log)
+            record["violation"] = is_bad
             if is_bad:
-                record["violation"] = True
                 record["state"] = "VIOLATION"
                 current_violations += 1
-            elif is_static:
-                record["violation"] = False
+            elif record.get("state") == "VIOLATION":
                 record["state"] = "COMPLIANT"
 
             if self.show_debug:
@@ -738,8 +763,6 @@ class PPEPipeline:
 
             # Determine minimalist worker label and thin hairline colors
             wid = str(worker_id) if worker_id is not None else str(idx)
-            no_helmet = record.get("helmet_violation", False)
-            no_vest = record.get("vest_violation", False)
 
             if is_bad:
                 box_color = (72, 72, 235)  # Subtle crisp red (BGR)
@@ -790,7 +813,7 @@ class PPEPipeline:
                     )
                     occupied.append(rect)
 
-            if is_bad:
+            if is_bad and should_log:
                 zone_str = ",".join(zones)
                 snap_path = self.evidence.capture(
                     annotated,

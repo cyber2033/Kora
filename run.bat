@@ -33,7 +33,7 @@ set "PYTHON_EXE=%VENV_DIR%\Scripts\python.exe"
 set "PATH=%VENV_DIR%\Scripts;%PATH%"
 
 :: 3. Verify core packages (auto-install only if missing)
-"%PYTHON_EXE%" -c "import flask, cv2, yaml, ultralytics, onnxruntime, PIL" >nul 2>nul
+"%PYTHON_EXE%" -c "import flask, cv2, yaml, ultralytics, onnxruntime, PIL, scipy, lap" >nul 2>nul
 if errorlevel 1 (
     echo [SETUP] Installing missing dependencies from requirements.txt...
     "%PYTHON_EXE%" -m pip install -r "%CD%\requirements.txt"
@@ -51,27 +51,49 @@ if not exist "%CD%\weights\best.onnx" if not exist "%CD%\weights\best.pt" (
     exit /b 1
 )
 
-:: 5. Guard against duplicate launch on port 5000
-netstat -ano | findstr ":5000 " | findstr "LISTENING" >nul 2>nul
-if not errorlevel 1 (
-    echo ==============================================================
-    echo   Kora is already running on http://127.0.0.1:5000
-    echo   Opening existing dashboard in browser...
-    echo ==============================================================
-    start "" http://127.0.0.1:5000
-    pause
-    exit /b 0
+:: 5. Determine target port (--port N, default 5000) and guard against port conflicts
+set "APP_PORT=5000"
+set "NEXT_IS_PORT=0"
+for %%A in (%*) do (
+    if "!NEXT_IS_PORT!"=="1" (
+        set "APP_PORT=%%A"
+        set "NEXT_IS_PORT=0"
+    ) else if /i "%%A"=="--port" (
+        set "NEXT_IS_PORT=1"
+    )
 )
 
-:: 6. Performance & Real-Time Camera Optimization Flags (Tuned for Ultra 5 125H)
-set "OMP_NUM_THREADS=6"
-set "MKL_NUM_THREADS=6"
+"%PYTHON_EXE%" -c "import socket, sys; s=socket.socket(); s.settimeout(0.5); rc=s.connect_ex(('127.0.0.1', int(sys.argv[1]))); s.close(); sys.exit(0 if rc == 0 else 1)" "%APP_PORT%" >nul 2>nul
+if not errorlevel 1 (
+    "%PYTHON_EXE%" -c "import json, sys, urllib.request; d=json.loads(urllib.request.urlopen('http://127.0.0.1:' + sys.argv[1] + '/api/stats', timeout=1).read()); sys.exit(0 if 'workers' in d and 'source' in d else 1)" "%APP_PORT%" >nul 2>nul
+    if not errorlevel 1 (
+        echo ==============================================================
+        echo   Kora is already running on http://127.0.0.1:%APP_PORT%
+        echo   Opening existing dashboard in browser...
+        echo ==============================================================
+        start "" http://127.0.0.1:%APP_PORT%
+        pause
+        exit /b 0
+    ) else (
+        echo [ERROR] Port %APP_PORT% is already in use by another application.
+        echo         Run with a different port: run.bat --port 5055
+        pause
+        exit /b 1
+    )
+)
+
+:: 6. Performance & Real-Time Camera Optimization Flags (bounded to <= 6 threads)
+set "CPU_THREADS=%NUMBER_OF_PROCESSORS%"
+if "!CPU_THREADS!"=="" set "CPU_THREADS=4"
+if !CPU_THREADS! GTR 6 set "CPU_THREADS=6"
+set "OMP_NUM_THREADS=!CPU_THREADS!"
+set "MKL_NUM_THREADS=!CPU_THREADS!"
 set "ORT_INTRA_OP_NUM_THREADS=4"
 
 echo ==============================================================
 echo   Kora - Starting Real-Time Web Dashboard...
 echo   Python:      %PYTHON_EXE%
-echo   Dashboard:   http://127.0.0.1:5000
+echo   Dashboard:   http://127.0.0.1:%APP_PORT%
 echo   Press Ctrl+C to stop
 echo ==============================================================
 

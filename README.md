@@ -20,9 +20,9 @@
 
 ## Verified Benchmarks & Dataset Summary
 
-- **Trained Checkpoint (`weights/best.pt`, Kaggle 100 Epochs, `imgsz=640`, `SGD`, `batch=16`):**
+- **Trained Checkpoint (`weights/best.pt`, YOLOv8n Kaggle 100 Epochs, `imgsz=640`, `SGD`, `batch=16`):**
   - **Precision:** `89.99%` · **Recall:** `73.11%` · **mAP@0.50:** `80.88%` · **mAP@0.50:0.95:** `50.71%`
-  - Model classes: `Hardhat`, `NO-Hardhat`, `Safety Vest`, `NO-Safety Vest`, `Person`, `Mask`, `NO-Mask`, `Safety Cone`, `machinery`, `vehicle` (pipeline evaluates active `Person`, `Hardhat`, and `Safety Vest` compliance).
+  - Model classes: `Hardhat`, `Mask`, `NO-Hardhat`, `NO-Mask`, `NO-Safety Vest`, `Person`, `Safety Cone`, `Safety Vest`, `machinery`, `vehicle` (pipeline matches active `Person`, `Hardhat`, and `Safety Vest` classes by name; `data.yaml` defines 5 canonical classes for local `train.py` fine-tuning with `yolo11n.pt`).
 - **Dataset Audit:** `2,605` training images and `114` validation images (`0` corrupt images, `0` missing labels, `0` train-val duplicates).
 - **CPU Runtime Throughput (`Intel Core Ultra 5 125H`, `16 GB RAM`, `imgsz=640`):**
   - Single-frame inference: `37.1 ms` (`26.95 FPS` raw on `best.pt`)
@@ -40,7 +40,7 @@ cd ppe-safety-detection
 run.bat
 ```
 
-`run.bat` automatically creates/uses `.venv`, checks required packages (`Flask`, `OpenCV`, `Ultralytics`, `PyYAML`, `Pillow`, `ONNX Runtime`), verifies port `5000`, and opens `http://127.0.0.1:5000`.
+`run.bat` automatically creates/uses `.venv`, checks required packages (`Flask`, `OpenCV`, `Ultralytics`, `PyYAML`, `Pillow`, `ONNX Runtime`, `SciPy`, `lap`), checks port availability (supports `--port`), and opens `http://127.0.0.1:5000`.
 
 ### Optional CLI Flags & Standalone Tools
 - `python web_app.py --no-browser` — start dashboard without auto-opening a browser tab
@@ -49,6 +49,18 @@ run.bat
 - `python detect.py --source 0` — run OpenCV CLI detector (`Q` quit, `S` snapshot, `Z` debug regions, `M` audio toggle)
 - `python desktop_app.py` — launch the standalone Tkinter desktop GUI
 - `python train.py` — fine-tune a custom checkpoint using `config.yaml` and `data.yaml`
+- `python web_app.py --cloud` — test stateless cloud mode (browser webcam & client-side video loop) locally
+
+### Deploy to Vercel
+
+The project includes [`Dockerfile.vercel`](Dockerfile.vercel), `.dockerignore`, and `.vercelignore` configured for Vercel Container Images on Fluid Compute (`CPU-only PyTorch`, `gunicorn`, `/tmp`-only logging, browser `getUserMedia` webcam, client-side video frame extraction, and per-tab stateless inference):
+
+```bash
+cd ppe-safety-detection
+vercel --prod
+```
+
+*(If deploying via Git integration from the parent repository, set Vercel's **Root Directory** to `ppe-safety-detection`.)*
 
 ---
 

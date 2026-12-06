@@ -18,6 +18,18 @@ def parse_source(value):
     return int(value) if str(value).isdigit() else value
 
 
+def resolve_source(value):
+    """Parse camera index and resolve relative file/folder paths against project ROOT."""
+    parsed = parse_source(value)
+    if isinstance(parsed, str) and not is_live_source(parsed):
+        path = Path(parsed)
+        if not path.is_absolute() and not path.exists():
+            candidate = ROOT / path
+            if candidate.exists():
+                return str(candidate)
+    return parsed
+
+
 def is_live_source(source):
     """Return True for local camera indices and live network stream URLs."""
     return isinstance(source, int) or str(source).lower().startswith(("rtsp://", "rtmp://", "http://", "https://"))
@@ -86,7 +98,7 @@ def _process_image_file(image_path, pipeline, output_dir):
     if frame is None:
         print(f"[WARN] Could not read image: {image_path}")
         return
-    annotated, _ = pipeline.process_frame(frame, event_time=0.0, is_static=True)
+    annotated, _ = pipeline.process_frame(frame, event_time=0.0, is_static=True, log_events=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / f"{image_path.stem}_annotated.jpg"
     cv2.imwrite(str(out_file), annotated)
@@ -105,7 +117,6 @@ def _run_stream(source, pipeline, output_path, screenshot_dir, no_display):
         fps = 20.0
 
     writer = None
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     window_name = "PPE Safety Violation Detection - Local HUD"
     paused = False
     last_annotated = None
@@ -134,7 +145,11 @@ def _run_stream(source, pipeline, output_path, screenshot_dir, no_display):
 
             t_start = time.perf_counter()
             ok, frame = grabber.read() if grabber else cap.read()
-            if not ok:
+            if not ok or frame is None:
+                if live:
+                    if not no_display and (cv2.waitKey(1) & 0xFF) == ord("q"):
+                        break
+                    continue
                 break
 
             event_time = None if live else (pipeline.frame_count / fps)
@@ -212,7 +227,7 @@ def main():
         show_debug=args.show_zones,
     )
 
-    source = parse_source(args.source)
+    source = resolve_source(args.source)
     try:
         if isinstance(source, str) and Path(source).is_dir():
             folder = Path(source)

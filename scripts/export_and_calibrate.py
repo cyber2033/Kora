@@ -2,9 +2,15 @@
 import argparse
 import csv
 from pathlib import Path
+import sys
 from ultralytics import YOLO
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.violation import normalize_name
 
 
 def export_model(weights_path, fmt="onnx", imgsz=640):
@@ -17,6 +23,32 @@ def export_model(weights_path, fmt="onnx", imgsz=640):
     return Path(str(exported))
 
 
+def _validate_class_alignment(model, data_yaml):
+    """Ensure checkpoint class IDs match data.yaml before running validation metrics."""
+    with open(data_yaml, "r", encoding="utf-8") as f:
+        meta = yaml.safe_load(f) or {}
+    raw_names = meta.get("names", {})
+    if isinstance(raw_names, list):
+        yaml_names = {i: normalize_name(n) for i, n in enumerate(raw_names)}
+    else:
+        yaml_names = {int(k): normalize_name(v) for k, v in raw_names.items()}
+
+    model_names = {int(k): normalize_name(v) for k, v in (model.names or {}).items()}
+    if len(model_names) != len(yaml_names):
+        raise ValueError(
+            f"Model has {len(model_names)} classes ({list(model.names.values())}), "
+            f"but {data_yaml.name} has {len(yaml_names)} classes ({list(raw_names.values())}). "
+            "Pass a matching data.yaml or train locally with train.py first."
+        )
+    mismatches = [
+        f"id {cid}: model='{model_names.get(cid)}' vs yaml='{yaml_names.get(cid)}'"
+        for cid in sorted(yaml_names)
+        if model_names.get(cid) != yaml_names.get(cid)
+    ]
+    if mismatches:
+        raise ValueError("Class ID mismatch between model and data.yaml: " + "; ".join(mismatches))
+
+
 def calibrate_thresholds(weights_path, data_yaml, imgsz=640, thresholds=None):
     """Sweep confidence thresholds on validation split and log optimal F1 point."""
     if not weights_path.exists():
@@ -26,6 +58,7 @@ def calibrate_thresholds(weights_path, data_yaml, imgsz=640, thresholds=None):
 
     thresholds = thresholds or [0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
     model = YOLO(str(weights_path))
+    _validate_class_alignment(model, data_yaml)
     rows = []
 
     for conf in thresholds:

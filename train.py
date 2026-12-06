@@ -105,11 +105,27 @@ def main():
             raise FileNotFoundError("Training finished but best.pt was not found in runs/")
         best = max(candidates, key=lambda p: p.stat().st_mtime)
 
-    (ROOT / "weights").mkdir(exist_ok=True)
-    shutil.copy2(best, ROOT / "weights" / "best.pt")
+    weights_dir = ROOT / "weights"
+    weights_dir.mkdir(exist_ok=True)
+    target_pt = weights_dir / "best.pt"
+    shutil.copy2(best, target_pt)
+
+    # Keep any existing ONNX export synchronized with the newly trained checkpoint
+    target_onnx = weights_dir / "best.onnx"
+    if target_onnx.exists():
+        try:
+            exported = YOLO(str(target_pt)).export(format="onnx", imgsz=args.imgsz)
+            exported_path = Path(str(exported))
+            if exported_path.resolve() != target_onnx.resolve() and exported_path.exists():
+                shutil.move(str(exported_path), str(target_onnx))
+            print(f"Updated ONNX model: {target_onnx}")
+        except Exception as exc:
+            target_onnx.unlink(missing_ok=True)
+            print(f"[WARN] Removed stale {target_onnx.name} (ONNX re-export failed: {exc})")
+
     _save_metrics_report(results, ROOT / "outputs" / "reports" / "train_metrics.json")
 
-    print(f"\nBest model copied to: {ROOT / 'weights' / 'best.pt'}")
+    print(f"\nBest model copied to: {target_pt}")
     print(f"Metrics saved to: {ROOT / 'outputs' / 'reports' / 'train_metrics.json'}")
     print("Run: python detect.py --source 0")
 
